@@ -14,8 +14,7 @@ pub async fn export_board(
     let filter = repo::TaskFilter::default();
     let tasks = repo::list_tasks_by_board(&state.db, board_id, &filter, state.now()).await?;
     let mut task_rows = Vec::with_capacity(tasks.len());
-    for model in &tasks {
-        let dto = task_dto(&state, model).await?;
+    for dto in task_queries::task_dtos(&state, &tasks).await? {
         task_rows.push(json!({
             "title": dto.title,
             "descriptionMd": dto.description_md,

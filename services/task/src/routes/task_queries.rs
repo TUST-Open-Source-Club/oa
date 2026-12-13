@@ -126,10 +126,7 @@ pub async fn list_board_tasks(
         event_id: query.event_id,
     };
     let tasks = repo::list_tasks_by_board(&state.db, board_id, &filter, state.now()).await?;
-    let mut dtos = Vec::with_capacity(tasks.len());
-    for model in &tasks {
-        dtos.push(task_dto(&state, model).await?);
-    }
+    let dtos = task_dtos(&state, &tasks).await?;
     Ok(Json(json!(dtos)))
 }
 
@@ -143,10 +140,7 @@ pub async fn list_archived_tasks(
     let board = load_board(&state, board_id).await?;
     repo::ensure_member(&state.db, board.project_id, user_id).await?;
     let tasks = repo::list_archived_tasks(&state.db, board_id).await?;
-    let mut dtos = Vec::with_capacity(tasks.len());
-    for model in &tasks {
-        dtos.push(task_dto(&state, model).await?);
-    }
+    let dtos = task_dtos(&state, &tasks).await?;
     Ok(Json(json!(dtos)))
 }
 
@@ -170,10 +164,7 @@ pub async fn list_tasks(
     let user_id = user_id_of(&auth)?;
     repo::ensure_member(&state.db, project_id, user_id).await?;
     let tasks = repo::list_tasks(&state.db, project_id, query.column_id, query.assignee_id).await?;
-    let mut items = Vec::with_capacity(tasks.len());
-    for model in &tasks {
-        items.push(task_dto(&state, model).await?);
-    }
+    let items = task_dtos(&state, &tasks).await?;
     Ok(Json(items))
 }
 
@@ -182,34 +173,63 @@ pub(super) async fn task_dto(
     state: &SharedState,
     model: &task::Model,
 ) -> Result<TaskDto, AppError> {
-    let mut dto = TaskDto::from(model);
-    let assignees = repo::list_task_assignees(&state.db, model.id).await?;
-    if !assignees.is_empty() {
-        dto.assignee_ids = assignees.iter().map(|id| id.to_string()).collect();
-        dto.assignee_id = assignees.first().map(|id| id.to_string());
+    Ok(task_dtos(state, std::slice::from_ref(model))
+        .await?
+        .remove(0))
+}
+
+/// 批量加载关联数据，按输入顺序组装任务。
+pub(super) async fn task_dtos(
+    state: &SharedState,
+    models: &[task::Model],
+) -> Result<Vec<TaskDto>, AppError> {
+    if models.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut labels = repo::labels_for_tasks(&state.db, &[model.id]).await?;
-    if let Some(rows) = labels.remove(&model.id) {
-        dto.labels = rows.iter().map(LabelDto::from).collect();
-    }
-    dto.spent_minutes = repo::spent_minutes(&state.db, model.id).await?;
-    let blockers = repo::list_blockers(&state.db, model.id).await?;
-    dto.blocked_by = blockers
-        .iter()
-        .map(|row| BlockerDto {
-            id: row.id.to_string(),
-            title: row.title.clone(),
-            status: row.status.clone(),
-        })
-        .collect();
-    if let Some(attachment_id) = model.cover_attachment_id {
-        if let Ok(token) = sign_attachment_token(&state.config.internal_secret, attachment_id) {
-            dto.cover_url = Some(format!(
-                "/api/v1/task/attachments/{attachment_id}/file?token={token}"
-            ));
+    let ids: Vec<_> = models.iter().map(|m| m.id).collect();
+    let assignees = repo::assignees_for_tasks(&state.db, &ids).await?;
+    let labels = repo::labels_for_tasks(&state.db, &ids).await?;
+    let minutes = repo::spent_minutes_for_tasks(&state.db, &ids).await?;
+    let blockers = repo::blockers_for_tasks(&state.db, &ids).await?;
+    let mut dtos = Vec::with_capacity(models.len());
+    for model in models {
+        let mut dto = TaskDto::from(model);
+        if let Some(assignees) = assignees.get(&model.id) {
+            let mut ordered = assignees.clone();
+            if let Some(primary) = model.assignee_id {
+                if let Some(pos) = ordered.iter().position(|id| *id == primary) {
+                    if pos > 0 {
+                        ordered[..=pos].rotate_right(1);
+                    }
+                }
+            }
+            dto.assignee_ids = ordered.iter().map(|id| id.to_string()).collect();
+            dto.assignee_id = ordered.first().map(|id| id.to_string());
         }
+        if let Some(rows) = labels.get(&model.id) {
+            dto.labels = rows.iter().map(LabelDto::from).collect();
+        }
+        dto.spent_minutes = minutes.get(&model.id).copied().unwrap_or_default();
+        dto.blocked_by = blockers
+            .get(&model.id)
+            .into_iter()
+            .flatten()
+            .map(|row| BlockerDto {
+                id: row.id.to_string(),
+                title: row.title.clone(),
+                status: row.status.clone(),
+            })
+            .collect();
+        if let Some(attachment_id) = model.cover_attachment_id {
+            if let Ok(token) = sign_attachment_token(&state.config.internal_secret, attachment_id) {
+                dto.cover_url = Some(format!(
+                    "/api/v1/task/attachments/{attachment_id}/file?token={token}"
+                ));
+            }
+        }
+        dtos.push(dto);
     }
-    Ok(dto)
+    Ok(dtos)
 }
 
 /// `GET /tasks/{id}`。
@@ -245,9 +265,6 @@ pub async fn my_tasks(
         _ => (None, true),
     };
     let items = repo::my_tasks(&state.db, user_id, due_before, only_open).await?;
-    let mut dtos = Vec::with_capacity(items.len());
-    for model in &items {
-        dtos.push(task_dto(&state, model).await?);
-    }
+    let dtos = task_dtos(&state, &items).await?;
     Ok(Json(dtos))
 }

@@ -1,5 +1,7 @@
 //! 数据访问层：只操作 im schema。
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, Value as SqlValue};
 use sea_orm::{
@@ -236,13 +238,20 @@ pub async fn list_conversations(
         .all(db)
         .await
         .map_err(map_db_err)?;
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conversations: HashMap<_, _> = conversation::Entity::find()
+        .filter(conversation::Column::Id.is_in(members.iter().map(|m| m.conversation_id)))
+        .all(db)
+        .await
+        .map_err(map_db_err)?
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect();
     let mut result = Vec::with_capacity(members.len());
     for member in members {
-        if let Some(conversation) = conversation::Entity::find_by_id(member.conversation_id)
-            .one(db)
-            .await
-            .map_err(map_db_err)?
-        {
+        if let Some(conversation) = conversations.remove(&member.conversation_id) {
             result.push(ConversationWithMember {
                 conversation,
                 member,
@@ -251,6 +260,85 @@ pub async fn list_conversations(
     }
     result.sort_by_key(|row| std::cmp::Reverse(row.conversation.updated_at));
     Ok(result)
+}
+
+/// 按会话汇总活跃成员。
+pub async fn members_for_conversations(
+    db: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<Uuid>>, AppError> {
+    let mut members = HashMap::new();
+    if ids.is_empty() {
+        return Ok(members);
+    }
+    let rows = conversation_member::Entity::find()
+        .select_only()
+        .column(conversation_member::Column::ConversationId)
+        .column(conversation_member::Column::UserId)
+        .filter(conversation_member::Column::ConversationId.is_in(ids.iter().copied()))
+        .filter(conversation_member::Column::LeftAt.is_null())
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await
+        .map_err(map_db_err)?;
+    for (id, user) in rows {
+        members.entry(id).or_insert_with(Vec::new).push(user);
+    }
+    Ok(members)
+}
+
+/// 每个会话只取主消息流的最后一条。
+pub async fn last_messages_for_conversations(
+    db: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, message::Model>, AppError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = message::Model::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT DISTINCT ON (conversation_id) * FROM messages
+         WHERE conversation_id = ANY($1) AND thread_root_id IS NULL
+         ORDER BY conversation_id, seq DESC",
+        [SqlValue::from(ids.to_vec())],
+    ))
+    .all(db)
+    .await
+    .map_err(map_db_err)?;
+    Ok(rows.into_iter().map(|m| (m.conversation_id, m)).collect())
+}
+
+/// 每个会话使用自己的已读位点，线程回复也计入提及，已撤回消息不计入，支持 `@all`（不含发送者本人）。
+pub async fn unread_mention_conversations(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    unread: &[(Uuid, i64)],
+) -> Result<HashSet<Uuid>, AppError> {
+    if unread.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (ids, cursors): (Vec<_>, Vec<_>) = unread.iter().copied().unzip();
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.id FROM unnest($1::uuid[], $2::bigint[]) AS r(id, last_read_seq)
+         WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = r.id
+            AND m.seq > r.last_read_seq
+            AND m.status <> 'recalled'
+            AND (m.mentions @> $3::jsonb
+                 OR (m.mentions @> '[\"@all\"]'::jsonb AND m.sender_id IS DISTINCT FROM $4)))",
+            [
+                SqlValue::from(ids),
+                SqlValue::from(cursors),
+                SqlValue::from(serde_json::json!([user_id.to_string()])),
+                SqlValue::from(user_id),
+            ],
+        ))
+        .await
+        .map_err(map_db_err)?;
+    rows.iter()
+        .map(|row| row.try_get("", "id").map_err(map_db_err))
+        .collect()
 }
 
 /// 列出会话成员（活跃）。
@@ -366,29 +454,6 @@ pub async fn insert_message(
     .await
     .map_err(map_db_err)?;
     Ok((model, true))
-}
-
-/// 会话中是否存在未读的 @ 提及（`seq` 大于已读位点且 `mentions` 含该用户）。
-pub async fn has_unread_mention(
-    db: &DatabaseConnection,
-    conversation_id: Uuid,
-    user_id: Uuid,
-    after_seq: i64,
-) -> Result<bool, AppError> {
-    // 未读消息量有界（未读位点之后），这里在应用层判断 jsonb 数组，避免依赖 SQL 方言细节
-    let unread = message::Entity::find()
-        .filter(message::Column::ConversationId.eq(conversation_id))
-        .filter(message::Column::Seq.gt(after_seq))
-        .all(db)
-        .await
-        .map_err(map_db_err)?;
-    let needle = user_id.to_string();
-    Ok(unread.iter().any(|row| {
-        row.mentions
-            .as_array()
-            .map(|items| items.iter().any(|v| v.as_str() == Some(needle.as_str())))
-            .unwrap_or(false)
-    }))
 }
 
 /// 按序号倒序分页拉取历史消息（返回按 seq 升序）。

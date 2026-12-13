@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, RwLock,
+};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -44,12 +47,41 @@ pub async fn spawn() -> TestApp {
 
 /// 启动测试应用并附加/覆盖配置（如 `TASK_STORAGE_PATH`）。
 pub async fn spawn_with_env(extra_env: HashMap<String, String>) -> TestApp {
+    spawn_inner(extra_env, None).await
+}
+
+/// 在独立的单连接池上统计 SeaORM 执行的 SQL。
+pub async fn spawn_counted() -> (TestApp, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = spawn_inner(HashMap::new(), Some(count.clone())).await;
+    (app, count)
+}
+
+async fn spawn_inner(
+    extra_env: HashMap<String, String>,
+    counter: Option<Arc<AtomicUsize>>,
+) -> TestApp {
     let url = test_database_url();
     let schema = format!("test_{}", Uuid::now_v7().simple());
     let database = db::connect_with_schema(&url, &schema)
         .await
         .expect("连接测试数据库失败");
     Migrator::up(&database, None).await.expect("迁移失败");
+
+    let database = if let Some(count) = counter {
+        let _ = database.close().await;
+        let mut options = sea_orm::ConnectOptions::new(url.clone());
+        options
+            .max_connections(1)
+            .set_schema_search_path(schema.clone());
+        let mut db = sea_orm::Database::connect(options).await.unwrap();
+        db.set_metric_callback(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        db
+    } else {
+        database
+    };
 
     let mut rng = rand_core::OsRng;
     let private = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("keygen");
