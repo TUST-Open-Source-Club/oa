@@ -4,6 +4,7 @@
 //! 然后由后台任务周期性调用 [`drain_once`]。
 
 use chrono::{DateTime, Duration, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -139,7 +140,7 @@ pub async fn mark_sent(
         .map_err(AppError::internal)
 }
 
-/// 标记失败并按指数退避安排重试。
+/// 标记失败并按指数退避安排重试（仅更新仍处于 `pending` 状态的记录，避免竞态覆写已发送记录）。
 pub async fn mark_retry(
     db: &DatabaseConnection,
     id: Uuid,
@@ -147,15 +148,13 @@ pub async fn mark_retry(
     next_at: DateTime<Utc>,
     error: &str,
 ) -> Result<(), AppError> {
-    let mut active = ActiveModel {
-        id: Set(id),
-        ..Default::default()
-    };
-    active.attempts = Set(attempts);
-    active.available_at = Set(next_at.fixed_offset());
-    active.last_error = Set(Some(error.to_string()));
-    active
-        .update(db)
+    Entity::update_many()
+        .col_expr(Column::Attempts, Expr::value(attempts))
+        .col_expr(Column::AvailableAt, Expr::value(next_at.fixed_offset()))
+        .col_expr(Column::LastError, Expr::value(Some(error.to_string())))
+        .filter(Column::Id.eq(id))
+        .filter(Column::Status.eq("pending"))
+        .exec(db)
         .await
         .map(|_| ())
         .map_err(AppError::internal)

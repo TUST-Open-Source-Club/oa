@@ -99,6 +99,26 @@ async fn retry_marks_row_and_schedules_backoff() {
         row.available_at > Utc::now().fixed_offset(),
         "应安排到未来重试"
     );
+
+    // 已标记 sent 的记录不应被竞态 mark_retry 覆写
+    outbox::mark_sent(&db, id, Utc::now())
+        .await
+        .expect("mark sent");
+    let later = Utc::now() + chrono::Duration::seconds(300);
+    outbox::mark_retry(&db, id, 99, later, "stale retry")
+        .await
+        .expect("mark retry after sent");
+    let sent_row = outbox::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .expect("find")
+        .expect("row");
+    assert_eq!(sent_row.status, "sent");
+    assert_eq!(sent_row.attempts, 1, "已 sent 记录的 attempts 不应被覆写");
+    assert_eq!(
+        sent_row.last_error, None,
+        "已 sent 记录的 last_error 不应被覆写"
+    );
 }
 
 #[tokio::test]
