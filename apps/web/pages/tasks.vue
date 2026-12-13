@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** 任务看板：多人指派、起止时间、认领、完成/终止、编辑删除、拖拽换列、项目成员管理。 */
 import { Button, Input } from '@club-oa/ui'
+import { mergeTaskDelta } from '../utils/task-sync'
 
 interface ProjectItem { id: string; name: string }
 interface LabelItem {
@@ -47,7 +48,7 @@ const projectId = ref('')
 const boards = ref<Array<{ id: string; name: string; position: number; swimlane?: string }>>([])
 const labels = ref<LabelItem[]>([])
 const draftLabelIds = ref<string[]>([])
-const filters = reactive({ q: '', assigneeId: '', labelId: '', due: '' })
+const filters = reactive({ q: '', assigneeId: '', labelId: '', due: '', eventId: String(route.query.eventId ?? '') })
 const archivedOpen = ref(false)
 const archivedTasks = ref<TaskItem[]>([])
 const timeEntries = ref<Array<{ id: string; userId: string; minutes: number; note: string; spentOn: string; createdAt: string }>>([])
@@ -63,6 +64,7 @@ const quickAddTitle = ref('')
 const eventsById = ref<Record<string, string>>({})
 const currentCoverId = ref<string | null>(null)
 const syncCursor = ref('')
+let boardLoad = 0
 let syncTimer: ReturnType<typeof setInterval> | undefined
 const templates = ref<Array<{ id: string; name: string; title: string; descriptionMd: string }>>([])
 const myTasksOpen = ref(false)
@@ -230,25 +232,28 @@ async function switchProject() {
 
 /** 加载看板（列 + 任务）。 */
 async function loadBoard() {
+  const load = ++boardLoad
+  clearInterval(syncTimer)
+  syncCursor.value = ''
   if (!boardId.value) {
     columns.value = []
     tasks.value = []
     return
   }
-  const params = new URLSearchParams()
-  if (filters.q.trim()) params.set('q', filters.q.trim())
-  if (filters.assigneeId) params.set('assigneeId', filters.assigneeId)
-  if (filters.labelId) params.set('labelId', filters.labelId)
-  if (filters.due) params.set('due', filters.due)
-  const query = params.toString() ? `?${params.toString()}` : ''
+  const params: Record<string, string> = {}
+  for (const [key, value] of Object.entries(filters)) {
+    if (value.trim()) params[key] = value.trim()
+  }
   const [cols, list] = await Promise.all([
     api<ColumnItem[]>(`boards/${boardId.value}/columns`),
-    api<TaskItem[]>(`boards/${boardId.value}/tasks${query}`),
+    api<TaskItem[]>(`boards/${boardId.value}/tasks`, { params }),
   ])
+  if (load !== boardLoad) return
   columns.value = cols
   tasks.value = list
-  await refreshCursor()
-  startSyncTimer()
+  await refreshCursor(load, params).catch(() => undefined)
+  if (load !== boardLoad) return
+  startSyncTimer(load, params)
   labels.value = await api<LabelItem[]>(`boards/${boardId.value}/labels`).catch(() => [])
   templates.value = await api<Array<{ id: string; name: string; title: string; descriptionMd: string }>>(
     `boards/${boardId.value}/templates`,
@@ -291,36 +296,24 @@ async function createLabel() {
 }
 
 /** 记录当前服务端时间作为增量游标。 */
-async function refreshCursor() {
-  if (!boardId.value) return
-  const snapshot = await api<{ serverTime: string; tasks: TaskItem[] }>(
+async function refreshCursor(load: number, params: Record<string, string>) {
+  const since = syncCursor.value
+  const result = await api<{ serverTime: string; tasks: TaskItem[]; removedIds?: string[] }>(
     `boards/${boardId.value}/sync`,
+    { params: since ? { ...params, since } : params },
   )
-  mergeTasks(snapshot.tasks)
-  syncCursor.value = snapshot.serverTime
-}
-
-/** 把增量任务合并进列表。 */
-function mergeTasks(incoming: TaskItem[]) {
-  for (const task of incoming) {
-    const index = tasks.value.findIndex((item) => item.id === task.id)
-    if (index >= 0) tasks.value[index] = task
-    else tasks.value.push(task)
-  }
+  if (load !== boardLoad || since !== syncCursor.value) return
+  tasks.value = mergeTaskDelta(tasks.value, result.tasks, result.removedIds)
+  syncCursor.value = result.serverTime
 }
 
 /** 增量轮询（4s），抽屉打开时暂停避免打断编辑。 */
-function startSyncTimer() {
+function startSyncTimer(load: number, params: Record<string, string>) {
   clearInterval(syncTimer)
   syncTimer = setInterval(async () => {
-    if (!boardId.value || taskOpen.value || !syncCursor.value) return
+    if (!boardId.value || taskOpen.value) return
     try {
-      const result = await api<{ serverTime: string; tasks: TaskItem[] }>(
-        `boards/${boardId.value}/sync`,
-        { params: { since: syncCursor.value } },
-      )
-      mergeTasks(result.tasks)
-      syncCursor.value = result.serverTime
+      await refreshCursor(load, params)
     } catch {
       // 轮询失败忽略，下次重试
     }
@@ -616,6 +609,7 @@ function clearFilters() {
   filters.assigneeId = ''
   filters.labelId = ''
   filters.due = ''
+  filters.eventId = ''
   void loadBoard()
 }
 

@@ -8,6 +8,8 @@ pub async fn archive_task(
 ) -> Result<StatusCode, AppError> {
     let user_id = user_id_of(&auth)?;
     let model = load_task_for_member(&state, user_id, task_id).await?;
+    let board = board_of_task(&state, &model).await?;
+    ensure_board_editor(&state, &board, user_id).await?;
     repo::archive_task(&state.db, &model, state.now(), true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -19,7 +21,9 @@ pub async fn restore_task(
     Path(task_id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     let user_id = user_id_of(&auth)?;
-    let model = load_task_for_member(&state, user_id, task_id).await?;
+    let model = load_task_including_archived(&state, user_id, task_id).await?;
+    let board = board_of_task(&state, &model).await?;
+    ensure_board_editor(&state, &board, user_id).await?;
     repo::archive_task(&state.db, &model, state.now(), false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -217,12 +221,7 @@ pub async fn update_task(
         }
     }
     let before_snapshot = task_snapshot(&state, &model).await?;
-    let old_assignees = repo::list_task_assignees(&state.db, model.id).await?;
-    let legacy_old: Vec<Uuid> = if old_assignees.is_empty() {
-        model.assignee_id.into_iter().collect()
-    } else {
-        old_assignees
-    };
+    let legacy_old = repo::effective_task_assignees(&state.db, &model).await?;
     let mut replaced: Option<Vec<Uuid>> = None;
     let assignee_field = if let Some(mut list) = input.assignee_ids {
         list.dedup();
@@ -353,10 +352,7 @@ pub async fn update_task_status(
         run_automations(&state, &board, &updated, "task.completed", user_id).await;
     }
     if matches!(input.status.as_str(), "done" | "terminated") {
-        let mut targets = repo::list_task_assignees(&state.db, updated.id).await?;
-        if targets.is_empty() {
-            targets.extend(updated.assignee_id);
-        }
+        let mut targets = repo::effective_task_assignees(&state.db, &updated).await?;
         targets.retain(|id| *id != user_id);
         if !targets.is_empty() {
             let event_type = if input.status == "done" {
@@ -388,10 +384,7 @@ pub async fn claim_task(
 ) -> Result<Json<TaskDto>, AppError> {
     let user_id = user_id_of(&auth)?;
     let model = load_task_for_member(&state, user_id, task_id).await?;
-    let mut assignees = repo::list_task_assignees(&state.db, model.id).await?;
-    if assignees.is_empty() {
-        assignees.extend(model.assignee_id);
-    }
+    let mut assignees = repo::effective_task_assignees(&state.db, &model).await?;
     if !assignees.contains(&user_id) {
         assignees.push(user_id);
     }
@@ -420,9 +413,12 @@ pub async fn delete_task(
 ) -> Result<StatusCode, AppError> {
     let user_id = user_id_of(&auth)?;
     let model = load_task_for_member(&state, user_id, task_id).await?;
+    let board = board_of_task(&state, &model).await?;
+    ensure_board_editor(&state, &board, user_id).await?;
     let before_snapshot = task_snapshot(&state, &model).await?;
-    repo::delete_task(&state.db, model.id).await?;
-    let _ = club_bus::audit::record(
+    let now = state.now();
+    repo::archive_task(&state.db, &model, now, true).await?;
+    club_bus::audit::record(
         &state.db,
         "task",
         &model.id.to_string(),
@@ -430,9 +426,10 @@ pub async fn delete_task(
         Some(before_snapshot),
         None,
         Some(user_id),
-        state.now(),
+        now,
     )
-    .await;
+    .await
+    .map_err(repo::map_db_err)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

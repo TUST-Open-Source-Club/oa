@@ -96,6 +96,8 @@ impl From<&task::Model> for TaskDto {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardTaskQuery {
+    /// 增量同步游标，普通列表忽略。
+    pub since: Option<String>,
     /// 负责人。
     pub assignee_id: Option<Uuid>,
     /// 标签。
@@ -108,6 +110,18 @@ pub struct BoardTaskQuery {
     pub event_id: Option<Uuid>,
 }
 
+impl From<BoardTaskQuery> for repo::TaskFilter {
+    fn from(query: BoardTaskQuery) -> Self {
+        Self {
+            assignee_id: query.assignee_id,
+            label_id: query.label_id,
+            keyword: query.q,
+            due: query.due,
+            event_id: query.event_id,
+        }
+    }
+}
+
 /// `GET /boards/{id}/tasks`：看板任务（支持筛选）。
 pub async fn list_board_tasks(
     State(state): State<SharedState>,
@@ -118,13 +132,7 @@ pub async fn list_board_tasks(
     let user_id = user_id_of(&auth)?;
     let board = load_board(&state, board_id).await?;
     repo::ensure_member(&state.db, board.project_id, user_id).await?;
-    let filter = repo::TaskFilter {
-        assignee_id: query.assignee_id,
-        label_id: query.label_id,
-        keyword: query.q,
-        due: query.due,
-        event_id: query.event_id,
-    };
+    let filter = query.into();
     let tasks = repo::list_tasks_by_board(&state.db, board_id, &filter, state.now()).await?;
     let mut dtos = Vec::with_capacity(tasks.len());
     for model in &tasks {

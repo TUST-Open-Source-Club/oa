@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use uuid::Uuid;
 
@@ -228,7 +228,7 @@ pub async fn find_column(
 /// 创建任务。
 #[allow(clippy::too_many_arguments)]
 pub async fn create_task(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     project_id: Uuid,
     column_id: Uuid,
     title: &str,
@@ -375,7 +375,9 @@ pub async fn list_tasks(
     column_id: Option<Uuid>,
     assignee_id: Option<Uuid>,
 ) -> Result<Vec<task::Model>, AppError> {
-    let mut select = task::Entity::find().filter(task::Column::ProjectId.eq(project_id));
+    let mut select = task::Entity::find()
+        .filter(task::Column::ProjectId.eq(project_id))
+        .filter(task::Column::ArchivedAt.is_null());
     if let Some(column_id) = column_id {
         select = select.filter(task::Column::ColumnId.eq(column_id));
     }
@@ -417,7 +419,11 @@ pub async fn update_task(
         active.priority = Set(priority);
     }
     if let Some(due_at) = due_at {
-        active.due_at = Set(due_at.map(|value| value.fixed_offset()));
+        let due_at = due_at.map(|value| value.fixed_offset());
+        if due_at != task.due_at {
+            active.due_reminded_at = Set(None);
+        }
+        active.due_at = Set(due_at);
     }
     if let Some(start_at) = start_at {
         active.start_at = Set(start_at.map(|value| value.fixed_offset()));
@@ -470,6 +476,7 @@ pub async fn my_tasks(
     }
     let mut select = task::Entity::find()
         .filter(task::Column::ProjectId.is_in(ids))
+        .filter(task::Column::ArchivedAt.is_null())
         .filter(task::Column::AssigneeId.eq(user_id));
     if let Some(due_before) = due_before {
         // NULL 截止时间自然不满足 lte
@@ -571,7 +578,7 @@ pub async fn list_comments(
 
 /// 覆盖任务负责人（先清空再写入）。
 pub async fn set_task_assignees(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     task_id: Uuid,
     user_ids: &[Uuid],
     now: DateTime<Utc>,
@@ -609,6 +616,18 @@ pub async fn list_task_assignees(
     Ok(rows.into_iter().map(|row| row.user_id).collect())
 }
 
+/// 任务有效负责人（`task_assignees` 为空时回退 legacy `task.assignee_id`）。
+pub async fn effective_task_assignees(
+    db: &DatabaseConnection,
+    task: &task::Model,
+) -> Result<Vec<Uuid>, AppError> {
+    let mut assignees = list_task_assignees(db, task.id).await?;
+    if assignees.is_empty() {
+        assignees.extend(task.assignee_id);
+    }
+    Ok(assignees)
+}
+
 /// 更新任务状态（done 记录完成时间，active 清除）。
 pub async fn update_task_status(
     db: &DatabaseConnection,
@@ -625,31 +644,6 @@ pub async fn update_task_status(
     });
     active.updated_at = Set(now.fixed_offset());
     active.update(db).await.map_err(map_db_err)
-}
-
-/// 删除任务及其关联数据。
-pub async fn delete_task(db: &DatabaseConnection, task_id: Uuid) -> Result<(), AppError> {
-    use crate::entity::{comment, subtask, task_assignee};
-    task_assignee::Entity::delete_many()
-        .filter(task_assignee::Column::TaskId.eq(task_id))
-        .exec(db)
-        .await
-        .map_err(map_db_err)?;
-    subtask::Entity::delete_many()
-        .filter(subtask::Column::TaskId.eq(task_id))
-        .exec(db)
-        .await
-        .map_err(map_db_err)?;
-    comment::Entity::delete_many()
-        .filter(comment::Column::TaskId.eq(task_id))
-        .exec(db)
-        .await
-        .map_err(map_db_err)?;
-    task::Entity::delete_by_id(task_id)
-        .exec(db)
-        .await
-        .map_err(map_db_err)?;
-    Ok(())
 }
 
 /// 按快照重建任务（撤销删除；负责人由调用方回填）。
@@ -700,10 +694,12 @@ pub async fn restore_task(
             .unwrap_or(0)),
         created_by: Set(fallback_created_by),
         archived_at: Set(None),
-        estimated_minutes: Set(None),
-        event_id: Set(None),
+        estimated_minutes: Set(snapshot["estimatedMinutes"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())),
+        event_id: Set(uuid_of(snapshot.get("eventId"))),
         due_reminded_at: Set(None),
-        cover_attachment_id: Set(None),
+        cover_attachment_id: Set(uuid_of(snapshot.get("coverAttachmentId"))),
         status: Set(snapshot
             .get("status")
             .and_then(serde_json::Value::as_str)
@@ -746,7 +742,7 @@ pub async fn default_board(
 
 /// 新建看板。
 pub async fn create_board(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     project_id: Uuid,
     name: &str,
     now: DateTime<Utc>,
@@ -839,8 +835,22 @@ pub async fn list_tasks_by_board(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut select = task::Entity::find()
-        .filter(task::Column::ColumnId.is_in(ids))
+    let select = task::Entity::find().filter(task::Column::ColumnId.is_in(ids));
+    visible_tasks(db, select, filter, now)
+        .await?
+        .order_by_asc(task::Column::Position)
+        .all(db)
+        .await
+        .map_err(map_db_err)
+}
+
+async fn visible_tasks(
+    db: &DatabaseConnection,
+    select: sea_orm::Select<task::Entity>,
+    filter: &TaskFilter,
+    now: DateTime<Utc>,
+) -> Result<sea_orm::Select<task::Entity>, AppError> {
+    let mut select = select
         .filter(task::Column::Status.ne("terminated"))
         .filter(task::Column::ArchivedAt.is_null());
     if let Some(assignee) = filter.assignee_id {
@@ -892,11 +902,7 @@ pub async fn list_tasks_by_board(
         }
         _ => {}
     }
-    select
-        .order_by_asc(task::Column::Position)
-        .all(db)
-        .await
-        .map_err(map_db_err)
+    Ok(select)
 }
 
 /// 看板归档任务。
@@ -926,6 +932,7 @@ pub async fn archive_task(
     archived: bool,
 ) -> Result<task::Model, AppError> {
     let mut active: task::ActiveModel = model.clone().into();
+    active.updated_at = Set(now.fixed_offset());
     active.archived_at = Set(if archived {
         Some(now.fixed_offset())
     } else {
@@ -967,7 +974,7 @@ pub async fn list_labels(
 
 /// 新建标签。
 pub async fn create_label(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     board_id: Uuid,
     name: &str,
     color: &str,
@@ -1025,7 +1032,7 @@ pub async fn delete_label(db: &DatabaseConnection, label_id: Uuid) -> Result<(),
 
 /// 给卡片打标签（幂等）。
 pub async fn attach_label(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     task_id: Uuid,
     label_id: Uuid,
 ) -> Result<(), AppError> {
@@ -1042,8 +1049,8 @@ pub async fn attach_label(
     }
     .insert(db)
     .await
-    .map(|_| ())
-    .map_err(map_db_err)
+    .map_err(map_db_err)?;
+    touch_task(db, task_id).await
 }
 
 /// 取消卡片标签。
@@ -1052,11 +1059,26 @@ pub async fn detach_label(
     task_id: Uuid,
     label_id: Uuid,
 ) -> Result<(), AppError> {
-    task_label::Entity::delete_by_id((task_id, label_id))
+    let result = task_label::Entity::delete_by_id((task_id, label_id))
         .exec(db)
         .await
-        .map(|_| ())
-        .map_err(map_db_err)
+        .map_err(map_db_err)?;
+    if result.rows_affected > 0 {
+        touch_task(db, task_id).await?;
+    }
+    Ok(())
+}
+
+async fn touch_task(db: &impl ConnectionTrait, task_id: Uuid) -> Result<(), AppError> {
+    task::ActiveModel {
+        id: sea_orm::Unchanged(task_id),
+        updated_at: Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .map(|_| ())
+    .map_err(map_db_err)
 }
 
 /// 卡片 → 标签映射。
@@ -1167,26 +1189,47 @@ pub async fn delete_board_member(
         .map_err(map_db_err)
 }
 
-/// 看板内自 `since` 之后更新的任务（排除归档/终止）。
+/// 同一时间窗内的可见任务和已退出当前视图的 ID。
 pub async fn list_tasks_updated_since(
     db: &DatabaseConnection,
+    project_id: Uuid,
     board_id: Uuid,
     since: DateTime<Utc>,
-) -> Result<Vec<task::Model>, AppError> {
+    server_time: DateTime<Utc>,
+    filter: &TaskFilter,
+) -> Result<(Vec<task::Model>, Vec<String>), AppError> {
     let columns = list_columns_by_board(db, board_id).await?;
-    let ids: Vec<Uuid> = columns.iter().map(|column| column.id).collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    task::Entity::find()
-        .filter(task::Column::ColumnId.is_in(ids))
-        .filter(task::Column::Status.ne("terminated"))
-        .filter(task::Column::ArchivedAt.is_null())
+    let changed = task::Entity::find()
+        .filter(task::Column::ProjectId.eq(project_id))
         .filter(task::Column::UpdatedAt.gt(since.fixed_offset()))
+        .filter(task::Column::UpdatedAt.lte(server_time.fixed_offset()));
+    let ids = changed
+        .clone()
+        .select_only()
+        .column(task::Column::Id)
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await
+        .map_err(map_db_err)?;
+    if ids.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let board_changed =
+        changed.filter(task::Column::ColumnId.is_in(columns.into_iter().map(|column| column.id)));
+    let tasks = visible_tasks(db, board_changed, filter, server_time)
+        .await?
         .order_by_asc(task::Column::UpdatedAt)
         .all(db)
         .await
-        .map_err(map_db_err)
+        .map_err(map_db_err)?;
+    let mut removed: std::collections::BTreeSet<_> = ids.into_iter().collect();
+    for task in &tasks {
+        removed.remove(&task.id);
+    }
+    Ok((
+        tasks,
+        removed.into_iter().map(|id| id.to_string()).collect(),
+    ))
 }
 
 /// 24 小时内到期、尚未提醒的任务。
@@ -1291,6 +1334,7 @@ pub async fn list_blockers(
     let ids: Vec<Uuid> = links.iter().map(|row| row.blocked_by_id).collect();
     task::Entity::find()
         .filter(task::Column::Id.is_in(ids))
+        .filter(task::Column::ArchivedAt.is_null())
         .order_by_asc(task::Column::CreatedAt)
         .all(db)
         .await
@@ -1375,7 +1419,7 @@ pub async fn column_active_task_count(
 
 /// 设置/清除列 WIP 上限。
 pub async fn set_column_wip(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     column: &column::Model,
     wip_limit: Option<i32>,
 ) -> Result<column::Model, AppError> {
@@ -1397,7 +1441,7 @@ pub async fn rename_column(
 
 /// 设置预估工时（分钟）。
 pub async fn set_task_estimate(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     model: &task::Model,
     minutes: Option<i32>,
 ) -> Result<task::Model, AppError> {
@@ -1488,6 +1532,7 @@ pub async fn burndown_points(
         task::Entity::find()
             .filter(task::Column::ColumnId.is_in(ids))
             .filter(task::Column::Status.ne("terminated"))
+            .filter(task::Column::ArchivedAt.is_null())
             .all(db)
             .await
             .map_err(map_db_err)?
@@ -1517,7 +1562,7 @@ pub async fn burndown_points(
 
 /// 更新看板泳道。
 pub async fn set_board_swimlane(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     model: &board::Model,
     swimlane: &str,
 ) -> Result<board::Model, AppError> {
@@ -1586,7 +1631,7 @@ pub async fn delete_automation_rule(
 
 /// 建列（可指定是否完成列），位置自动排到末尾。
 pub async fn create_column_with(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     project_id: Uuid,
     board_id: Uuid,
     name: &str,
