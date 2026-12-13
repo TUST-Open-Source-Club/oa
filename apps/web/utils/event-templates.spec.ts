@@ -20,21 +20,18 @@ describe('event checklist templates', () => {
   })
 
   it('counts due dates backwards from the event start', () => {
-    const items = buildChecklist('recruit', start, new Date('2026-10-01T00:00:00Z'))
+    const items = buildChecklist('recruit', start)
     const first = items[0]!
     expect(first.title).toBe('确认宣讲场地')
-    expect(new Date(first.dueAt).toISOString()).toBe(
+    expect(first.dueAt).toBe(
       new Date(new Date(start).getTime() - 7 * 24 * 3600 * 1000).toISOString(),
     )
     const last = items[items.length - 1]!
-    expect(new Date(last.dueAt).toISOString()).toBe(new Date(start).toISOString())
+    expect(last.dueAt).toBe(new Date(start).toISOString())
   })
 
-  it('uses now when the event has no start time', () => {
-    const now = new Date('2026-10-01T00:00:00Z')
-    const items = buildChecklist('lecture', null, now)
-    expect(new Date(items[0]!.dueAt).toISOString()).toBe(
-      new Date(now.getTime() - 10 * 24 * 3600 * 1000).toISOString(),
-    )
+  it.each([null, undefined, '', 'invalid'])('leaves deadlines unset for %s', (value) => {
+    const items = buildChecklist('lecture', value)
+    for (const item of items) expect(item.dueAt).toBeNull()
   })
 })

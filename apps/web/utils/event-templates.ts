@@ -72,13 +72,11 @@ export function findChecklistTemplate(key: string | null | undefined): Checklist
 export function buildChecklist(
   key: string | null | undefined,
   startAt: string | null | undefined,
-  now: Date = new Date(),
-): Array<ChecklistTemplateItem & { dueAt: string }> {
+): Array<ChecklistTemplateItem & { dueAt: string | null }> {
   const template = findChecklistTemplate(key)
-  const start = startAt ? new Date(startAt) : now
-  const base = Number.isNaN(start.getTime()) ? now : start
-  return template.items.map((item) => {
-    const due = new Date(base.getTime() - item.dueOffsetDays * 24 * 3600 * 1000)
-    return { ...item, dueAt: due.toISOString() }
-  })
+  const start = startAt ? Date.parse(startAt) : NaN
+  return template.items.map((item) => ({
+    ...item,
+    dueAt: Number.isNaN(start) ? null : new Date(start - item.dueOffsetDays * 86400000).toISOString(),
+  }))
 }

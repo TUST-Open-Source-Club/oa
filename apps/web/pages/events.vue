@@ -9,6 +9,8 @@ interface EventItem {
   slug: string
   title: string
   status: string
+  startAt: string | null
+  endAt: string | null
   capacity: number
   taskBoardId?: string | null
   taskProjectId?: string | null
@@ -31,8 +33,9 @@ const statusFilter = ref('')
 const message = ref('')
 const errorMessage = ref('')
 
-const newEvent = reactive({ slug: '', title: '', capacity: 0, needReview: false, emailVerify: true })
+const newEvent = reactive({ slug: '', title: '', startAt: '', endAt: '', capacity: 0, needReview: false, emailVerify: true })
 const createOpen = ref(false)
+const createError = ref('')
 const origin = ref('')
 const copied = ref(false)
 const qrOpen = ref(false)
@@ -175,7 +178,6 @@ async function generateChecklist() {
       { method: 'POST', body: { templateKey: checklistTemplate.value } },
     )
     message.value = result.existed ? '筹备清单已存在' : `已生成 ${result.tasks} 张筹备卡片`
-    await loadChecklist()
     await loadEvents()
   } catch (error) {
     message.value = apiErrorMessage(error, '生成筹备清单失败')
@@ -199,17 +201,36 @@ onMounted(() => {
   if (wanted) selectedId.value = wanted
 })
 
+/** 打开新建活动弹窗。 */
+function openCreateModal() {
+  createError.value = ''
+  createOpen.value = true
+}
+
 /** 创建活动。 */
 async function createEvent() {
-  message.value = ''
+  createError.value = ''
+  if (newEvent.startAt && newEvent.endAt && new Date(newEvent.endAt) < new Date(newEvent.startAt)) {
+    createError.value = '结束时间不能早于开始时间'
+    return
+  }
   try {
-    await api('events', { method: 'POST', body: { ...newEvent } })
+    await api('events', {
+      method: 'POST',
+      body: {
+        ...newEvent,
+        startAt: newEvent.startAt ? new Date(newEvent.startAt).toISOString() : null,
+        endAt: newEvent.endAt ? new Date(newEvent.endAt).toISOString() : null,
+      },
+    })
+    newEvent.startAt = ''
+    newEvent.endAt = ''
     newEvent.slug = ''
     newEvent.title = ''
     createOpen.value = false
     await loadEvents()
   } catch (error) {
-    message.value = (error as Error).message
+    createError.value = apiErrorMessage(error)
   }
 }
 
@@ -217,25 +238,27 @@ async function createEvent() {
 async function toggleStatus() {
   if (!selected.value) return
   const next = selected.value.status === 'open' ? 'closed' : 'open'
-  const result = await api<{ added: number }>(`events/${selectedId.value}/status`, {
-    method: 'POST',
-    body: { status: next },
-  })
-  if (result.added > 0) message.value = `已自动补建 ${result.added} 张收尾任务`
-  await loadEvents()
-  await loadDetail()
+  await setStatus(next)
 }
 
 /** 结束活动（自动补建收尾任务）。 */
 async function finishEvent() {
+  await setStatus('finished')
+}
+
+async function setStatus(status: 'open' | 'closed' | 'finished') {
   if (!selectedId.value) return
-  const result = await api<{ added: number }>(`events/${selectedId.value}/status`, {
-    method: 'POST',
-    body: { status: 'finished' },
-  })
-  if (result.added > 0) message.value = `已自动补建 ${result.added} 张收尾任务`
-  await loadEvents()
-  await loadDetail()
+  errorMessage.value = ''
+  try {
+    const result = await api<{ added: number }>(`events/${selectedId.value}/status`, {
+      method: 'POST',
+      body: { status },
+    })
+    await loadEvents()
+    if (result.added > 0) message.value = `已自动补建 ${result.added} 张收尾任务`
+  } catch (error) {
+    errorMessage.value = apiErrorMessage(error)
+  }
 }
 
 /** 审核操作。 */
@@ -294,7 +317,7 @@ onMounted(() => {
   <div class="mx-auto w-full max-w-[1200px] space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-[12px] text-neutral-500">创建活动、审核报名与签到统计</p>
-      <Button size="sm" @click="createOpen = true">
+      <Button size="sm" @click="openCreateModal">
         <AppIcon name="plus" class="size-4" /> 新建活动
       </Button>
     </div>
@@ -337,6 +360,8 @@ onMounted(() => {
             <h2 class="font-semibold">{{ selected.title }}</h2>
             <p class="text-xs text-neutral-400">
               报名页 /e/{{ selected.slug }} · 名额 {{ selected.capacity === 0 ? '不限' : selected.capacity }}
+              <span v-if="selected.startAt"> · 开始 {{ new Date(selected.startAt).toLocaleString() }}</span>
+              <span v-if="selected.endAt"> · 结束 {{ new Date(selected.endAt).toLocaleString() }}</span>
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -480,6 +505,13 @@ onMounted(() => {
 
     <AppModal :open="createOpen" title="新建活动" @close="createOpen = false">
       <div class="space-y-3">
+        <p
+          v-if="createError"
+          role="alert"
+          class="rounded-[var(--radius-field)] border border-danger-500/30 bg-danger-50 px-3 py-2 text-[12px] text-danger-700 dark:bg-danger-500/10"
+        >
+          {{ createError }}
+        </p>
         <label class="block text-[13px]">
           <span class="mb-1 block text-xs text-neutral-500">标题</span>
           <Input v-model="newEvent.title" placeholder="活动标题" />
@@ -487,6 +519,14 @@ onMounted(() => {
         <label class="block text-[13px]">
           <span class="mb-1 block text-xs text-neutral-500">slug（报名链接 /e/&lt;slug&gt;）</span>
           <Input v-model="newEvent.slug" placeholder="小写字母/数字/-" />
+        </label>
+        <label class="block text-[13px]">
+          <span class="mb-1 block text-xs text-neutral-500">开始时间（可选）</span>
+          <Input v-model="newEvent.startAt" type="datetime-local" />
+        </label>
+        <label class="block text-[13px]">
+          <span class="mb-1 block text-xs text-neutral-500">结束时间（可选）</span>
+          <Input v-model="newEvent.endAt" type="datetime-local" :min="newEvent.startAt" />
         </label>
         <label class="block text-[13px]">
           <span class="mb-1 block text-xs text-neutral-500">名额</span>

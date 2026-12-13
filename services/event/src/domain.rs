@@ -239,21 +239,23 @@ pub enum Decision {
     Pending,
     /// 进入候补。
     Waitlist,
+    /// 满员且不接受候补。
+    Full,
 }
 
 /// 根据名额/候补/审核开关决定初始状态。
 pub fn registration_decision(
-    approved_count: i64,
+    occupied_count: i64,
     capacity: i64,
     waitlist_enabled: bool,
     need_review: bool,
 ) -> Decision {
-    let full = capacity > 0 && approved_count >= capacity;
+    let full = capacity > 0 && occupied_count >= capacity;
     if full && waitlist_enabled {
         return Decision::Waitlist;
     }
     if full {
-        return Decision::Approved; // 逻辑上不应发生，路由层先拦截满员
+        return Decision::Full;
     }
     if need_review {
         Decision::Pending
@@ -362,6 +364,8 @@ mod tests {
 
     #[test]
     fn decisions_cover_capacity_and_review() {
+        assert_eq!(registration_decision(1, 1, false, true), Decision::Full);
+        assert_eq!(registration_decision(1, 1, true, true), Decision::Waitlist);
         assert_eq!(
             registration_decision(0, 10, false, false),
             Decision::Approved

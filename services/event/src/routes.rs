@@ -7,6 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use rust_xlsxwriter::Workbook;
+use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -250,6 +251,10 @@ pub struct CreateEventRequest {
     pub title: String,
     /// 详情。
     pub description_md: Option<String>,
+    /// 活动开始时间。
+    pub start_at: Option<DateTime<FixedOffset>>,
+    /// 活动结束时间。
+    pub end_at: Option<DateTime<FixedOffset>>,
     /// 名额（0 = 不限）。
     pub capacity: Option<i64>,
     /// 候补开关。
@@ -258,6 +263,49 @@ pub struct CreateEventRequest {
     pub need_review: Option<bool>,
     /// 邮箱验证开关。
     pub email_verify: Option<bool>,
+}
+
+fn validate_times(
+    start: Option<DateTime<FixedOffset>>,
+    end: Option<DateTime<FixedOffset>>,
+) -> Result<(), AppError> {
+    if start.zip(end).is_some_and(|(start, end)| end < start) {
+        return Err(AppError::unprocessable(
+            "EVENT_VALIDATION",
+            "结束时间不能早于开始时间",
+            vec![FieldError::new("endAt", "早于开始时间")],
+        ));
+    }
+    Ok(())
+}
+
+async fn lock_for_admin(
+    tx: &DatabaseTransaction,
+    user_id: Uuid,
+    event_id: Uuid,
+) -> Result<event::Model, AppError> {
+    let model = repo::lock_event(tx, event_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("EVENT_NOT_FOUND", "活动不存在"))?;
+    repo::ensure_event_admin(tx, event_id, user_id).await?;
+    Ok(model)
+}
+
+async fn validate_capacity(
+    tx: &DatabaseTransaction,
+    event_id: Uuid,
+    capacity: Option<i64>,
+) -> Result<(), AppError> {
+    if let Some(limit) = capacity.filter(|n| *n > 0) {
+        if repo::status_counts(tx, event_id).await?.occupied() > limit {
+            return Err(AppError::unprocessable(
+                "EVENT_VALIDATION",
+                "名额不能小于已占用数量",
+                vec![FieldError::new("capacity", "名额不足")],
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 校验 slug。
@@ -285,6 +333,7 @@ pub async fn create_event(
 ) -> Result<(StatusCode, Json<EventDto>), AppError> {
     let user_id = user_id_of(&auth)?;
     validate_slug(&input.slug)?;
+    validate_times(input.start_at, input.end_at)?;
     let title = input.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Err(AppError::unprocessable(
@@ -312,6 +361,8 @@ pub async fn create_event(
         &input.slug,
         title,
         input.description_md.as_deref().unwrap_or(""),
+        input.start_at,
+        input.end_at,
         capacity,
         input.waitlist_enabled.unwrap_or(true),
         input.need_review.unwrap_or(false),
@@ -360,14 +411,6 @@ pub async fn list_event_changes(
     Ok(Json(items))
 }
 
-/// 从快照读取字符串字段。
-fn snap_str(snapshot: &Value, key: &str) -> Option<String> {
-    snapshot
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
 /// `POST /changes/{id}/undo`：撤销活动编辑或表单变更。
 pub async fn undo_change(
     State(state): State<SharedState>,
@@ -392,6 +435,7 @@ pub async fn undo_change(
     let event_id: Uuid = entry.entity_id.parse().map_err(AppError::internal)?;
     let now = state.now();
     if entry.action == "form" {
+        let event_model = load_event_for_admin(&state, user_id, event_id).await?;
         let schema = before.get("schema").cloned().unwrap_or(Value::Null);
         if schema.is_null() {
             return Err(AppError::unprocessable(
@@ -412,46 +456,15 @@ pub async fn undo_change(
             now,
         )
         .await;
-        let event_model = repo::find_event(&state.db, event_id)
-            .await?
-            .ok_or_else(|| AppError::not_found("EVENT_NOT_FOUND", "活动不存在"))?;
         return Ok(Json(event_dto(&event_model)));
     }
-    let model = load_event_for_admin(&state, user_id, event_id).await?;
+    let tx = state.db.begin().await.map_err(repo::map_db_err)?;
+    let model = lock_for_admin(&tx, user_id, event_id).await?;
     let after_snapshot = serde_json::to_value(event_dto(&model)).map_err(AppError::internal)?;
-    let title = before
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(&model.title)
-        .to_string();
-    let updated = repo::update_event(
-        &state.db,
-        &model,
-        Some(title),
-        snap_str(&before, "descriptionMd"),
-        Some(match before.get("location") {
-            Some(Value::Null) | None => None,
-            Some(Value::String(text)) => Some(text.clone()),
-            _ => None,
-        }),
-        before.get("capacity").and_then(Value::as_i64),
-        before.get("waitlistEnabled").and_then(Value::as_bool),
-        before.get("needReview").and_then(Value::as_bool),
-        before.get("emailVerify").and_then(Value::as_bool),
-        before
-            .get("emailDomains")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            }),
-        snap_str(&before, "status"),
-        now,
-    )
-    .await?;
+    let snapshot: UpdateEventRequest =
+        serde_json::from_value(before).map_err(AppError::internal)?;
+    let updated = apply_event_update(&tx, &model, snapshot, now).await?;
+    tx.commit().await.map_err(repo::map_db_err)?;
     let _ = club_bus::audit::record(
         &state.db,
         "event",
@@ -488,6 +501,12 @@ pub struct UpdateEventRequest {
     /// 地点（null 清空）。
     #[serde(default, deserialize_with = "double_option")]
     pub location: Option<Option<String>>,
+    /// 活动开始时间（null 清空）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub start_at: Option<Option<DateTime<FixedOffset>>>,
+    /// 活动结束时间（null 清空）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub end_at: Option<Option<DateTime<FixedOffset>>>,
     /// 名额。
     pub capacity: Option<i64>,
     /// 候补开关。
@@ -511,6 +530,37 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+// 编辑与撤销共用锁内校验，缺省字段沿用锁定后的当前值。
+async fn apply_event_update(
+    tx: &DatabaseTransaction,
+    model: &event::Model,
+    input: UpdateEventRequest,
+    now: DateTime<Utc>,
+) -> Result<event::Model, AppError> {
+    validate_times(
+        input.start_at.unwrap_or(model.start_at),
+        input.end_at.unwrap_or(model.end_at),
+    )?;
+    validate_capacity(tx, model.id, input.capacity).await?;
+    repo::update_event(
+        tx,
+        model,
+        input.title,
+        input.description_md,
+        input.location,
+        input.start_at,
+        input.end_at,
+        input.capacity,
+        input.waitlist_enabled,
+        input.need_review,
+        input.email_verify,
+        input.email_domains,
+        input.status,
+        now,
+    )
+    .await
+}
+
 /// `PATCH /events/{id}`。
 pub async fn update_event(
     State(state): State<SharedState>,
@@ -519,7 +569,8 @@ pub async fn update_event(
     Json(input): Json<UpdateEventRequest>,
 ) -> Result<Json<EventDto>, AppError> {
     let user_id = user_id_of(&auth)?;
-    let model = load_event_for_admin(&state, user_id, event_id).await?;
+    let tx = state.db.begin().await.map_err(repo::map_db_err)?;
+    let model = lock_for_admin(&tx, user_id, event_id).await?;
     if let Some(status) = input.status.as_deref() {
         if ![
             event::STATUS_DRAFT,
@@ -549,21 +600,8 @@ pub async fn update_event(
         }
     }
     let before_snapshot = serde_json::to_value(event_dto(&model)).map_err(AppError::internal)?;
-    let updated = repo::update_event(
-        &state.db,
-        &model,
-        input.title,
-        input.description_md,
-        input.location,
-        input.capacity,
-        input.waitlist_enabled,
-        input.need_review,
-        input.email_verify,
-        input.email_domains,
-        input.status,
-        state.now(),
-    )
-    .await?;
+    let updated = apply_event_update(&tx, &model, input, state.now()).await?;
+    tx.commit().await.map_err(repo::map_db_err)?;
     let _ = club_bus::audit::record(
         &state.db,
         "event",
@@ -659,31 +697,32 @@ pub async fn review_registration(
     Json(input): Json<ReviewRequest>,
 ) -> Result<Json<RegistrationDto>, AppError> {
     let user_id = user_id_of(&auth)?;
-    let event_model = load_event_for_admin(&state, user_id, event_id).await?;
-    let model = repo::find_registration(&state.db, registration_id)
+    let tx = state.db.begin().await.map_err(repo::map_db_err)?;
+    let event_model = lock_for_admin(&tx, user_id, event_id).await?;
+    let model = repo::find_registration(&tx, registration_id)
         .await?
         .filter(|item| item.event_id == event_id)
         .ok_or_else(|| AppError::not_found("EVENT_REGISTRATION_NOT_FOUND", "报名不存在"))?;
-    match input.action.as_str() {
+    let occupied = matches!(
+        model.status.as_str(),
+        domain::STATUS_APPROVED | domain::STATUS_PENDING
+    );
+    let mut notification = None;
+    let updated = match input.action.as_str() {
         "approve" => {
-            let counts = repo::status_counts(&state.db, event_id).await?;
-            if event_model.capacity > 0 && counts.approved >= event_model.capacity {
+            if model.status == domain::STATUS_APPROVED {
+                return Ok(Json(registration_dto(&model)));
+            }
+            if !occupied
+                && event_model.capacity > 0
+                && repo::status_counts(&tx, event_id).await?.occupied() >= event_model.capacity
+            {
                 return Err(AppError::conflict("EVENT_FULL", "名额已满"));
             }
             let updated =
-                repo::set_registration_status(&state.db, &model, domain::STATUS_APPROVED).await?;
-            if let Some(target) = updated.user_id {
-                enqueue_event(
-                    &state,
-                    "event.registration.approved",
-                    vec![target],
-                    event_id,
-                    "报名已通过",
-                    &event_model.title,
-                )
-                .await;
-            }
-            Ok(Json(registration_dto(&updated)))
+                repo::set_registration_status(&tx, &model, domain::STATUS_APPROVED).await?;
+            notification = updated.user_id.map(|id| (id, "报名已通过"));
+            updated
         }
         "reject" | "cancel" => {
             let status = if input.action == "reject" {
@@ -691,34 +730,46 @@ pub async fn review_registration(
             } else {
                 domain::STATUS_CANCELLED
             };
-            let updated = repo::set_registration_status(&state.db, &model, status).await?;
-            // 释放名额时递补最早的候补
-            if model.status == domain::STATUS_APPROVED {
-                if let Some(next) = repo::earliest_waitlist(&state.db, event_id).await? {
-                    let promoted =
-                        repo::set_registration_status(&state.db, &next, domain::STATUS_APPROVED)
-                            .await?;
-                    if let Some(target) = promoted.user_id {
-                        enqueue_event(
-                            &state,
-                            "event.registration.approved",
-                            vec![target],
-                            event_id,
-                            "候补递补成功",
-                            &event_model.title,
-                        )
-                        .await;
+            let updated = repo::set_registration_status(&tx, &model, status).await?;
+            if occupied
+                && (event_model.capacity == 0
+                    || repo::status_counts(&tx, event_id).await?.occupied() < event_model.capacity)
+            {
+                if let Some(next) = repo::earliest_waitlist(&tx, event_id).await? {
+                    let status = if event_model.need_review {
+                        domain::STATUS_PENDING
+                    } else {
+                        domain::STATUS_APPROVED
+                    };
+                    let promoted = repo::set_registration_status(&tx, &next, status).await?;
+                    if status == domain::STATUS_APPROVED {
+                        notification = promoted.user_id.map(|id| (id, "候补递补成功"));
                     }
                 }
             }
-            Ok(Json(registration_dto(&updated)))
+            updated
         }
-        _ => Err(AppError::unprocessable(
-            "EVENT_VALIDATION",
-            "action 不合法",
-            vec![FieldError::new("action", "仅支持 approve/reject/cancel")],
-        )),
+        _ => {
+            return Err(AppError::unprocessable(
+                "EVENT_VALIDATION",
+                "action 不合法",
+                vec![FieldError::new("action", "仅支持 approve/reject/cancel")],
+            ))
+        }
+    };
+    tx.commit().await.map_err(repo::map_db_err)?;
+    if let Some((target, title)) = notification {
+        enqueue_event(
+            &state,
+            "event.registration.approved",
+            vec![target],
+            event_id,
+            title,
+            &event_model.title,
+        )
+        .await;
     }
+    Ok(Json(registration_dto(&updated)))
 }
 
 /// `POST /events/{id}/registrations/{rid}/checkin`：现场签到。
@@ -903,7 +954,7 @@ pub async fn public_event(
         .unwrap_or_else(domain::default_schema);
     let counts = repo::status_counts(&state.db, model.id).await?;
     let remaining = if model.capacity > 0 {
-        Some((model.capacity - counts.approved).max(0))
+        Some((model.capacity - counts.occupied()).max(0))
     } else {
         None
     };
@@ -913,6 +964,8 @@ pub async fn public_event(
         "title": model.title,
         "descriptionMd": model.description_md,
         "location": model.location,
+        "startAt": model.start_at,
+        "endAt": model.end_at,
         "capacity": model.capacity,
         "remaining": remaining,
         "waitlistEnabled": model.waitlist_enabled,
@@ -1005,7 +1058,8 @@ pub async fn register(
     Path(slug): Path<String>,
     Json(input): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let model = repo::find_event_by_slug(&state.db, &slug)
+    let tx = state.db.begin().await.map_err(repo::map_db_err)?;
+    let model = repo::lock_event_by_slug(&tx, &slug)
         .await?
         .filter(|model| model.status == event::STATUS_OPEN)
         .ok_or_else(|| AppError::not_found("EVENT_NOT_FOUND", "活动不存在或未开放"))?;
@@ -1021,7 +1075,7 @@ pub async fn register(
             return Err(AppError::forbidden("EVENT_REG_CLOSED", "报名已截止"));
         }
     }
-    let form = repo::latest_form_schema(&state.db, model.id)
+    let form = repo::latest_form_schema(&tx, model.id)
         .await?
         .ok_or_else(|| AppError::internal("活动缺少表单"))?;
     domain::validate_answers(&form.schema, &input.answers)?;
@@ -1059,7 +1113,7 @@ pub async fn register(
             vec![FieldError::new("email", "域名不在白名单")],
         ));
     }
-    if repo::find_active_registration(&state.db, model.id, &email)
+    if repo::find_active_registration(&tx, model.id, &email)
         .await?
         .is_some()
     {
@@ -1073,7 +1127,7 @@ pub async fn register(
     if model.email_verify {
         let code = input.code.as_deref().map(str::trim).unwrap_or("");
         let Some(record) = repo::latest_verification_code(
-            &state.db,
+            &tx,
             model.id,
             &email,
             verification_code::PURPOSE_REGISTER,
@@ -1095,34 +1149,30 @@ pub async fn register(
             ));
         }
         if domain::hash_code(code) != record.code_hash {
-            repo::bump_code_attempts(&state.db, &record).await?;
+            // 此前只有加锁读取，单独提交错误计数，避免随错误响应一起回滚。
+            repo::bump_code_attempts(&tx, &record).await?;
+            tx.commit().await.map_err(repo::map_db_err)?;
             return Err(AppError::bad_request("EVENT_CODE_INVALID", "验证码错误"));
         }
-        repo::mark_code_used(&state.db, &record, now).await?;
+        repo::mark_code_used(&tx, &record, now).await?;
     }
 
-    let counts = repo::status_counts(&state.db, model.id).await?;
+    let counts = repo::status_counts(&tx, model.id).await?;
     let decision = domain::registration_decision(
-        counts.approved,
+        counts.occupied(),
         model.capacity,
         model.waitlist_enabled,
         model.need_review,
     );
-    // 满员且未启用候补 → 拒绝
-    if model.capacity > 0
-        && counts.approved >= model.capacity
-        && decision == domain::Decision::Approved
-    {
-        return Err(AppError::conflict("EVENT_FULL", "名额已满"));
-    }
     let status = match decision {
+        domain::Decision::Full => return Err(AppError::conflict("EVENT_FULL", "名额已满")),
         domain::Decision::Approved => domain::STATUS_APPROVED,
         domain::Decision::Pending => domain::STATUS_PENDING,
         domain::Decision::Waitlist => domain::STATUS_WAITLIST,
     };
     let (name, phone) = domain::extract_contact(&input.answers);
     let registration = repo::create_registration(
-        &state.db,
+        &tx,
         model.id,
         form.version,
         optional_user_id(&auth),
@@ -1134,6 +1184,7 @@ pub async fn register(
         now,
     )
     .await?;
+    tx.commit().await.map_err(repo::map_db_err)?;
     enqueue_event(
         &state,
         "event.registration.created",
