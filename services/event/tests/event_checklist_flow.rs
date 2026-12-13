@@ -140,3 +140,28 @@ async fn finished_status_is_allowed() {
     .await;
     assert_eq!(updated.expect(StatusCode::OK)["status"], "finished");
 }
+
+#[tokio::test]
+async fn issue3_only_one_checklist_wins() {
+    let app = spawn().await;
+    let token = issue_token(&app, Uuid::now_v7());
+    let id = create_event(&app, &token, "race").await;
+    let url = format!("/api/v1/event/events/{id}/checklist");
+    let a = json!({"projectId":Uuid::now_v7(),"boardId":Uuid::now_v7()});
+    let b = json!({"projectId":Uuid::now_v7(),"boardId":Uuid::now_v7()});
+    let put = |body| request(&app.app, "PUT", &url, Some(&token), Some(body));
+    let (first, second) = tokio::join!(put(&a), put(&b));
+    let (winner, loser) = if first.status == StatusCode::OK {
+        (&a, second)
+    } else {
+        second.expect(StatusCode::OK);
+        (&b, first)
+    };
+    assert_eq!(
+        loser.expect(StatusCode::CONFLICT)["code"],
+        "EVENT_CHECKLIST_EXISTS"
+    );
+    let bound = put(winner).await.expect(StatusCode::OK);
+    assert_eq!(bound["taskProjectId"], winner["projectId"]);
+    assert_eq!(bound["taskBoardId"], winner["boardId"]);
+}
