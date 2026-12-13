@@ -82,12 +82,49 @@ pub async fn undo_change(
                 AppError::unprocessable("TASK_UNDO_UNSUPPORTED", "快照缺少项目", vec![])
             })?;
         repo::ensure_member(&state.db, project_id, user_id).await?;
-        let model = repo::restore_task(&state.db, &before, user_id, now).await?;
-        repo::set_task_assignees(&state.db, model.id, &snapshot_assignees(&before), now).await?;
-        model
+        let task_id = entry.entity_id.parse().map_err(AppError::internal)?;
+        if let Some(model) = repo::find_task(&state.db, task_id).await? {
+            if model.project_id != project_id {
+                return Err(AppError::unprocessable(
+                    "TASK_UNDO_UNSUPPORTED",
+                    "快照项目不匹配",
+                    vec![],
+                ));
+            }
+            let board = board_of_task(&state, &model).await?;
+            ensure_board_editor(&state, &board, user_id).await?;
+            if model.archived_at.is_none() {
+                return Err(AppError::unprocessable(
+                    "TASK_UNDO_UNSUPPORTED",
+                    "任务已处于活跃状态",
+                    vec![],
+                ));
+            }
+            repo::archive_task(&state.db, &model, now, false).await?
+        } else {
+            let column_id: Uuid = before
+                .get("columnId")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| {
+                    AppError::unprocessable("TASK_UNDO_UNSUPPORTED", "快照缺少 columnId", vec![])
+                })?;
+            let column = repo::find_column(&state.db, column_id)
+                .await?
+                .filter(|column| column.project_id == project_id)
+                .ok_or_else(|| AppError::not_found("TASK_COLUMN_NOT_FOUND", "看板列不存在"))?;
+            let board = load_board(&state, column.board_id).await?;
+            ensure_board_editor(&state, &board, user_id).await?;
+            let model = repo::restore_task(&state.db, &before, user_id, now).await?;
+            repo::set_task_assignees(&state.db, model.id, &snapshot_assignees(&before), now)
+                .await?;
+            model
+        }
     } else {
         let task_id: Uuid = entry.entity_id.parse().map_err(AppError::internal)?;
         let model = load_task_for_member(&state, user_id, task_id).await?;
+        let board = board_of_task(&state, &model).await?;
+        ensure_board_editor(&state, &board, user_id).await?;
         let assignees = snapshot_assignees(&before);
         let updated = repo::update_task(
             &state.db,
@@ -285,8 +322,7 @@ pub async fn create_comment(
         ));
     }
     let comment = repo::create_comment(&state.db, task_id, user_id, content, state.now()).await?;
-    let mut targets: Vec<Uuid> = repo::list_task_assignees(&state.db, task_id).await?;
-    targets.extend(model.assignee_id);
+    let mut targets = repo::effective_task_assignees(&state.db, &model).await?;
     targets.extend(input.mentions.iter().copied());
     targets.retain(|id| *id != user_id);
     targets.sort();

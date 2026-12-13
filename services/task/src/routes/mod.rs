@@ -61,7 +61,7 @@ fn user_id_of(auth: &AuthUser) -> Result<Uuid, AppError> {
         .map_err(|_| AppError::unauthorized("AUTH_INVALID_TOKEN", "访问令牌无效"))
 }
 
-/// 写入 outbox 事件（未配置总线时跳过）。
+/// 写入 outbox，非关键通知失败时记录日志。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue_event(
     state: &SharedState,
@@ -73,8 +73,28 @@ pub(crate) async fn enqueue_event(
     body: &str,
     priority: &str,
 ) {
+    if let Err(err) = enqueue_event_checked(
+        state, event_type, actor, targets, task_id, title, body, priority,
+    )
+    .await
+    {
+        tracing::warn!(error = %err, "任务事件写入 outbox 失败");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_event_checked(
+    state: &SharedState,
+    event_type: &str,
+    actor: Uuid,
+    targets: Vec<Uuid>,
+    task_id: Uuid,
+    title: &str,
+    body: &str,
+    priority: &str,
+) -> Result<(), AppError> {
     if targets.is_empty() {
-        return;
+        return Ok(());
     }
     let payload = json!({
         "id": Uuid::now_v7(),
@@ -86,9 +106,8 @@ pub(crate) async fn enqueue_event(
         "body": body,
         "priority": priority
     });
-    if let Err(err) = club_bus::outbox::enqueue(&state.db, event_type, &payload, Utc::now()).await {
-        tracing::warn!(error = %err, "任务事件写入 outbox 失败");
-    }
+    club_bus::outbox::enqueue(&state.db, event_type, &payload, state.now()).await?;
+    Ok(())
 }
 
 /// 有效看板角色（继承或覆盖）。
@@ -153,6 +172,18 @@ async fn load_board(state: &SharedState, board_id: Uuid) -> Result<board::Model,
 
 /// 加载任务并校验项目成员。
 async fn load_task_for_member(
+    state: &SharedState,
+    user_id: Uuid,
+    task_id: Uuid,
+) -> Result<task::Model, AppError> {
+    let model = load_task_including_archived(state, user_id, task_id).await?;
+    if model.archived_at.is_some() {
+        return Err(AppError::not_found("TASK_NOT_FOUND", "任务不存在"));
+    }
+    Ok(model)
+}
+
+async fn load_task_including_archived(
     state: &SharedState,
     user_id: Uuid,
     task_id: Uuid,

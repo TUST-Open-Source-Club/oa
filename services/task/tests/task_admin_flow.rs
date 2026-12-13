@@ -1,7 +1,7 @@
 //! 单任务读取/更新/删除、认领与状态流转集成测试。
 //!
 //! 覆盖 `GET|PATCH|DELETE /tasks/{id}`、`POST /tasks/{id}/claim`、
-//! `POST /tasks/{id}/status`，包括成员/非成员权限、校验失败、404 与删除级联。
+//! `POST /tasks/{id}/status`，包括成员/非成员权限、校验失败、404 与无损删除。
 
 mod common;
 
@@ -327,7 +327,7 @@ async fn task_get_update_and_delete() {
     .await
     .expect(StatusCode::FORBIDDEN);
 
-    // 删除任务时级联清理负责人/子任务/评论
+    // 归档保留负责人/子任务/评论
     let with_children = create_task(
         &app,
         &token,
@@ -369,25 +369,36 @@ async fn task_get_update_and_delete() {
         .one(&app.state.db)
         .await
         .expect("查询任务")
-        .is_none());
-    assert!(task_assignee::Entity::find()
-        .filter(task_assignee::Column::TaskId.eq(child_task_uuid))
-        .all(&app.state.db)
-        .await
-        .expect("查询负责人")
-        .is_empty());
-    assert!(subtask::Entity::find()
-        .filter(subtask::Column::TaskId.eq(child_task_uuid))
-        .all(&app.state.db)
-        .await
-        .expect("查询子任务")
-        .is_empty());
-    assert!(comment::Entity::find()
-        .filter(comment::Column::TaskId.eq(child_task_uuid))
-        .all(&app.state.db)
-        .await
-        .expect("查询评论")
-        .is_empty());
+        .unwrap()
+        .archived_at
+        .is_some());
+    assert_eq!(
+        task_assignee::Entity::find()
+            .filter(task_assignee::Column::TaskId.eq(child_task_uuid))
+            .all(&app.state.db)
+            .await
+            .expect("查询负责人")
+            .len(),
+        1
+    );
+    assert_eq!(
+        subtask::Entity::find()
+            .filter(subtask::Column::TaskId.eq(child_task_uuid))
+            .all(&app.state.db)
+            .await
+            .expect("查询子任务")
+            .len(),
+        1
+    );
+    assert_eq!(
+        comment::Entity::find()
+            .filter(comment::Column::TaskId.eq(child_task_uuid))
+            .all(&app.state.db)
+            .await
+            .expect("查询评论")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

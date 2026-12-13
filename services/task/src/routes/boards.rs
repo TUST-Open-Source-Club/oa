@@ -103,13 +103,8 @@ pub async fn delete_column(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 增量同步参数。
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncQuery {
-    /// 上次同步时间（RFC3339）。
-    pub since: Option<String>,
-}
+/// 与看板任务列表共享筛选参数。
+pub type SyncQuery = BoardTaskQuery;
 
 /// `GET /boards/{id}/sync?since=`：看板增量同步（轮询）。
 pub async fn board_sync(
@@ -118,6 +113,7 @@ pub async fn board_sync(
     Path(board_id): Path<Uuid>,
     Query(query): Query<SyncQuery>,
 ) -> Result<Json<Value>, AppError> {
+    let server_time = state.now();
     let user_id = user_id_of(&auth)?;
     let board = load_board(&state, board_id).await?;
     repo::ensure_member(&state.db, board.project_id, user_id).await?;
@@ -131,15 +127,24 @@ pub async fn board_sync(
                     vec![FieldError::new("since", "使用 RFC3339")],
                 )
             })?,
-        None => state.now() - chrono::Duration::seconds(30),
+        None => server_time - chrono::Duration::seconds(30),
     };
-    let tasks = repo::list_tasks_updated_since(&state.db, board_id, since).await?;
+    let (tasks, removed_ids) = repo::list_tasks_updated_since(
+        &state.db,
+        board.project_id,
+        board_id,
+        since,
+        server_time,
+        &query.into(),
+    )
+    .await?;
     let mut dtos = Vec::with_capacity(tasks.len());
     for model in &tasks {
         dtos.push(task_dto(&state, model).await?);
     }
     Ok(Json(json!({
-        "serverTime": state.now().to_rfc3339(),
+        "serverTime": server_time.to_rfc3339(),
+        "removedIds": removed_ids,
         "tasks": dtos,
     })))
 }
@@ -300,7 +305,7 @@ pub struct BoardRequest {
 }
 
 /// 校验泳道取值。
-fn valid_swimlane(value: &str) -> bool {
+pub(super) fn valid_swimlane(value: &str) -> bool {
     ["none", "assignee", "label"].contains(&value)
 }
 
