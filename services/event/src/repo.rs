@@ -1,10 +1,11 @@
 //! 数据访问层：只操作 event schema。
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set,
+    SqlErr, Statement,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -19,12 +20,23 @@ pub fn map_db_err(err: DbErr) -> AppError {
     AppError::internal(err)
 }
 
+fn registration_error(err: DbErr) -> AppError {
+    if matches!(
+        err.sql_err(),
+        Some(SqlErr::UniqueConstraintViolation(msg))
+            if msg.contains("ux_registrations_event_email_active")
+    ) {
+        return AppError::conflict("EVENT_ALREADY_REGISTERED", "该邮箱已报名");
+    }
+    map_db_err(err)
+}
+
 /// 状态计数。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, FromQueryResult)]
 pub struct StatusCounts {
     /// 已通过。
     pub approved: i64,
-    /// 待审核（含候补）。
+    /// 待审核（不含候补）。
     pub pending: i64,
     /// 候补。
     pub waitlist: i64,
@@ -34,6 +46,13 @@ pub struct StatusCounts {
     pub total: i64,
 }
 
+impl StatusCounts {
+    /// 已占用名额，待审核转为已通过不再额外占位。
+    pub fn occupied(&self) -> i64 {
+        self.approved + self.pending
+    }
+}
+
 /// 创建活动（创建者为管理员，附默认表单）。
 #[allow(clippy::too_many_arguments)]
 pub async fn create_event(
@@ -41,6 +60,8 @@ pub async fn create_event(
     slug: &str,
     title: &str,
     description_md: &str,
+    start_at: Option<DateTime<FixedOffset>>,
+    end_at: Option<DateTime<FixedOffset>>,
     capacity: i64,
     waitlist_enabled: bool,
     need_review: bool,
@@ -54,8 +75,8 @@ pub async fn create_event(
         title: Set(title.to_string()),
         description_md: Set(description_md.to_string()),
         location: Set(None),
-        start_at: Set(None),
-        end_at: Set(None),
+        start_at: Set(start_at),
+        end_at: Set(end_at),
         reg_start_at: Set(None),
         reg_end_at: Set(None),
         capacity: Set(capacity),
@@ -131,9 +152,34 @@ pub async fn find_event_by_slug(
         .map_err(map_db_err)
 }
 
+/// 按报名链接锁定活动，串行化同活动的名额变更。
+pub async fn lock_event_by_slug(
+    db: &DatabaseTransaction,
+    slug: &str,
+) -> Result<Option<event::Model>, AppError> {
+    event::Entity::find()
+        .filter(event::Column::Slug.eq(slug))
+        .lock_exclusive()
+        .one(db)
+        .await
+        .map_err(map_db_err)
+}
+
+/// 按主键锁定活动，供审核和编辑使用。
+pub async fn lock_event(
+    db: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<Option<event::Model>, AppError> {
+    event::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(db)
+        .await
+        .map_err(map_db_err)
+}
+
 /// 校验活动管理员。
-pub async fn ensure_event_admin(
-    db: &DatabaseConnection,
+pub async fn ensure_event_admin<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
@@ -147,12 +193,14 @@ pub async fn ensure_event_admin(
 
 /// 更新活动基础信息（None = 不修改）。
 #[allow(clippy::too_many_arguments)]
-pub async fn update_event(
-    db: &DatabaseConnection,
+pub async fn update_event<C: ConnectionTrait>(
+    db: &C,
     model: &event::Model,
     title: Option<String>,
     description_md: Option<String>,
     location: Option<Option<String>>,
+    start_at: Option<Option<DateTime<FixedOffset>>>,
+    end_at: Option<Option<DateTime<FixedOffset>>>,
     capacity: Option<i64>,
     waitlist_enabled: Option<bool>,
     need_review: Option<bool>,
@@ -170,6 +218,12 @@ pub async fn update_event(
     }
     if let Some(location) = location {
         active.location = Set(location);
+    }
+    if let Some(start) = start_at {
+        active.start_at = Set(start);
+    }
+    if let Some(end) = end_at {
+        active.end_at = Set(end);
     }
     if let Some(capacity) = capacity {
         active.capacity = Set(capacity);
@@ -220,8 +274,8 @@ pub async fn save_form_schema(
 }
 
 /// 最新表单 schema。
-pub async fn latest_form_schema(
-    db: &DatabaseConnection,
+pub async fn latest_form_schema<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
 ) -> Result<Option<form_schema::Model>, AppError> {
     form_schema::Entity::find()
@@ -233,34 +287,28 @@ pub async fn latest_form_schema(
 }
 
 /// 状态计数。
-pub async fn status_counts(
-    db: &DatabaseConnection,
+pub async fn status_counts<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
 ) -> Result<StatusCounts, AppError> {
-    let rows = registration::Entity::find()
-        .filter(registration::Column::EventId.eq(event_id))
-        .all(db)
-        .await
-        .map_err(map_db_err)?;
-    let mut counts = StatusCounts::default();
-    for row in rows {
-        counts.total += 1;
-        match row.status.as_str() {
-            "approved" => counts.approved += 1,
-            "pending" => counts.pending += 1,
-            "waitlist" => counts.waitlist += 1,
-            _ => {}
-        }
-        if row.checked_in_at.is_some() {
-            counts.checked_in += 1;
-        }
-    }
-    Ok(counts)
+    StatusCounts::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT COUNT(*) FILTER (WHERE status = 'approved') AS approved,
+                COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                COUNT(*) FILTER (WHERE status = 'waitlist') AS waitlist,
+                COUNT(checked_in_at) AS checked_in, COUNT(*) AS total
+         FROM registrations WHERE event_id = $1",
+        [event_id.into()],
+    ))
+    .one(db)
+    .await
+    .map_err(map_db_err)?
+    .ok_or_else(|| AppError::internal("报名统计缺失"))
 }
 
 /// 是否存在有效报名（同活动同邮箱仅一条，候补视为有效）。
-pub async fn find_active_registration(
-    db: &DatabaseConnection,
+pub async fn find_active_registration<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
     email: &str,
 ) -> Result<Option<registration::Model>, AppError> {
@@ -276,8 +324,8 @@ pub async fn find_active_registration(
 /// 创建报名。
 // 报名字段较多，逐个显式传参比额外包一层结构体更直观，故允许该 lint。
 #[allow(clippy::too_many_arguments)]
-pub async fn create_registration(
-    db: &DatabaseConnection,
+pub async fn create_registration<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
     schema_version: i64,
     user_id: Option<Uuid>,
@@ -304,12 +352,12 @@ pub async fn create_registration(
     }
     .insert(db)
     .await
-    .map_err(map_db_err)
+    .map_err(registration_error)
 }
 
 /// 查找报名。
-pub async fn find_registration(
-    db: &DatabaseConnection,
+pub async fn find_registration<C: ConnectionTrait>(
+    db: &C,
     registration_id: Uuid,
 ) -> Result<Option<registration::Model>, AppError> {
     registration::Entity::find_by_id(registration_id)
@@ -349,14 +397,14 @@ pub async fn list_registrations(
 }
 
 /// 设置报名状态。
-pub async fn set_registration_status(
-    db: &DatabaseConnection,
+pub async fn set_registration_status<C: ConnectionTrait>(
+    db: &C,
     model: &registration::Model,
     status: &str,
 ) -> Result<registration::Model, AppError> {
     let mut active: registration::ActiveModel = model.clone().into();
     active.status = Set(status.to_string());
-    active.update(db).await.map_err(map_db_err)
+    active.update(db).await.map_err(registration_error)
 }
 
 /// 签到。
@@ -371,8 +419,8 @@ pub async fn set_checked_in(
 }
 
 /// 最早的候补记录。
-pub async fn earliest_waitlist(
-    db: &DatabaseConnection,
+pub async fn earliest_waitlist<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
 ) -> Result<Option<registration::Model>, AppError> {
     registration::Entity::find()
@@ -431,8 +479,8 @@ async fn registration_tokens_cleanup(
 }
 
 /// 最新验证码记录。
-pub async fn latest_verification_code(
-    db: &DatabaseConnection,
+pub async fn latest_verification_code<C: ConnectionTrait>(
+    db: &C,
     event_id: Uuid,
     email: &str,
     purpose: &str,
@@ -443,14 +491,15 @@ pub async fn latest_verification_code(
         .filter(verification_code::Column::Purpose.eq(purpose))
         .filter(verification_code::Column::UsedAt.is_null())
         .order_by_desc(verification_code::Column::CreatedAt)
+        .lock_exclusive()
         .one(db)
         .await
         .map_err(map_db_err)
 }
 
 /// 标记验证码已用。
-pub async fn mark_code_used(
-    db: &DatabaseConnection,
+pub async fn mark_code_used<C: ConnectionTrait>(
+    db: &C,
     model: &verification_code::Model,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
@@ -460,8 +509,8 @@ pub async fn mark_code_used(
 }
 
 /// 增加验证码尝试次数。
-pub async fn bump_code_attempts(
-    db: &DatabaseConnection,
+pub async fn bump_code_attempts<C: ConnectionTrait>(
+    db: &C,
     model: &verification_code::Model,
 ) -> Result<(), AppError> {
     verification_code::Entity::update_many()

@@ -58,7 +58,7 @@ export default defineEventHandler(async (event) => {
   const first = columns[0]
   if (!first) throw createError({ statusCode: 502, statusMessage: 'TASK_COLUMN_MISSING' })
 
-  const items = buildChecklist(templateKey, detail.startAt, new Date())
+  const items = buildChecklist(templateKey, detail.startAt)
   const taskIds: string[] = []
   for (const item of items) {
     const task = (await $fetch(`${taskBase}/api/v1/task/columns/${first.id}/tasks`, {

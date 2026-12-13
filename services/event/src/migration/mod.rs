@@ -11,6 +11,9 @@ pub mod v2;
 /// v3：活动关联筹备项目/看板（P0 活动 × 任务连动）。
 pub mod v3;
 
+/// v4：同活动同邮箱仅允许一条有效报名。
+pub mod v4;
+
 /// 迁移入口。
 pub struct Migrator;
 
@@ -21,6 +24,7 @@ impl MigratorTrait for Migrator {
             Box::new(v1::Migration),
             Box::new(v2::Migration),
             Box::new(v3::Migration),
+            Box::new(v4::Migration),
         ]
     }
 }
