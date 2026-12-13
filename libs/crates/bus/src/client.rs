@@ -8,7 +8,12 @@ use serde_json::Value;
 
 use club_common::AppError;
 
-use crate::message::{parse_stream_reply, BusMessage};
+use crate::message::{
+    parse_autoclaim_reply, parse_pending_delivery_count, parse_stream_reply, BusMessage,
+};
+
+/// 各模块事件流的默认近似长度上限。
+pub const DEFAULT_STREAM_MAXLEN: usize = 10_000;
 
 /// 事件总线客户端（内部持有可克隆的连接管理器，连接自动重连）。
 #[derive(Clone)]
@@ -34,10 +39,29 @@ impl Bus {
 
     /// 发布事件到对应模块的流，返回消息 ID。
     pub async fn publish(&self, event_type: &str, payload: &Value) -> Result<String, AppError> {
+        self.publish_with_maxlen(event_type, payload, DEFAULT_STREAM_MAXLEN)
+            .await
+    }
+
+    /// 发布事件并按指定的近似长度上限裁剪流，返回消息 ID。
+    ///
+    /// `max_len` 必须大于 `0`，否则返回错误。
+    pub async fn publish_with_maxlen(
+        &self,
+        event_type: &str,
+        payload: &Value,
+        max_len: usize,
+    ) -> Result<String, AppError> {
+        if max_len == 0 {
+            return Err(AppError::internal("stream max_len 必须大于 0"));
+        }
         let stream = crate::message::stream_name(event_type);
         let mut connection = self.connection.clone();
         let id: String = cmd("XADD")
             .arg(&stream)
+            .arg("MAXLEN")
+            .arg("~")
+            .arg(max_len)
             .arg("*")
             .arg("eventType")
             .arg(event_type)
@@ -101,6 +125,53 @@ impl Bus {
             .await
             .map_err(AppError::internal)?;
         Ok(parse_stream_reply(&value))
+    }
+
+    /// 从指定游标认领空闲超时的待确认消息，返回下一游标和消息，游标为 0-0 表示本轮结束。
+    pub async fn autoclaim(
+        &self,
+        stream: &str,
+        group: &str,
+        consumer: &str,
+        min_idle_ms: u64,
+        start: &str,
+        count: usize,
+    ) -> Result<(String, Vec<BusMessage>), AppError> {
+        let mut connection = self.connection.clone();
+        let value = cmd("XAUTOCLAIM")
+            .arg(stream)
+            .arg(group)
+            .arg(consumer)
+            .arg(min_idle_ms)
+            .arg(start)
+            .arg("COUNT")
+            .arg(count)
+            .query_async(&mut connection)
+            .await
+            .map_err(AppError::internal)?;
+        parse_autoclaim_reply(stream, &value)
+            .ok_or_else(|| AppError::internal("无效的 XAUTOCLAIM 回复"))
+    }
+
+    /// 查询单条消息在消费组待确认列表中的累计投递次数；不在待确认列表则返回 `Ok(None)`。
+    pub async fn pending_delivery_count(
+        &self,
+        stream: &str,
+        group: &str,
+        id: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let mut connection = self.connection.clone();
+        let value: redis::Value = cmd("XPENDING")
+            .arg(stream)
+            .arg(group)
+            .arg(id)
+            .arg(id)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .map_err(AppError::internal)?;
+        parse_pending_delivery_count(&value)
+            .ok_or_else(|| AppError::internal("无效的 XPENDING 回复"))
     }
 
     /// 确认消息已处理（`XACK`）。

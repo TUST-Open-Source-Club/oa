@@ -46,17 +46,67 @@ pub fn parse_stream_reply(value: &redis::Value) -> Vec<BusMessage> {
             continue;
         };
         let stream_name = String::from_utf8_lossy(stream_name).to_string();
-        for entry in entries {
-            let redis::Value::Array(entry_parts) = entry else {
-                continue;
-            };
-            let (Some(redis::Value::BulkString(id)), Some(redis::Value::Array(fields))) =
-                (entry_parts.first(), entry_parts.get(1))
-            else {
-                continue;
-            };
-            let mut event_type = None;
-            let mut payload = None;
+        parse_entries(&stream_name, entries, &mut messages);
+    }
+    messages
+}
+
+/// Redis 6.2 返回游标和消息，7.x 另附已从待确认列表清除的 ID。
+pub(crate) fn parse_autoclaim_reply(
+    stream: &str,
+    value: &redis::Value,
+) -> Option<(String, Vec<BusMessage>)> {
+    use redis::Value::{Array, BulkString};
+    let Array(parts) = value else { return None };
+    let (cursor, entries) = match parts.as_slice() {
+        [BulkString(cursor), Array(entries)] | [BulkString(cursor), Array(entries), Array(_)] => {
+            (cursor, entries)
+        }
+        _ => return None,
+    };
+    let next = std::str::from_utf8(cursor).ok()?;
+    let (ms, seq) = next.split_once('-')?;
+    ms.parse::<u64>().ok()?;
+    seq.parse::<u64>().ok()?;
+    let mut messages = Vec::new();
+    parse_entries(stream, entries, &mut messages);
+    Some((next.to_owned(), messages))
+}
+
+/// 解析 `XPENDING <stream> <group> <id> <id> 1` 回复中的累计投递次数。
+///
+/// 空数组表示消息不在待确认列表，返回 `Some(None)`；格式异常返回 `None`。
+pub(crate) fn parse_pending_delivery_count(value: &redis::Value) -> Option<Option<u64>> {
+    use redis::Value::{Array, Int};
+    let Array(entries) = value else {
+        return None;
+    };
+    let Some(first) = entries.first() else {
+        return Some(None);
+    };
+    let Array(parts) = first else {
+        return None;
+    };
+    let Int(deliveries) = parts.get(3)? else {
+        return None;
+    };
+    u64::try_from(*deliveries).ok().map(Some)
+}
+
+fn parse_entries(stream_name: &str, entries: &[redis::Value], messages: &mut Vec<BusMessage>) {
+    for entry in entries {
+        let redis::Value::Array(entry_parts) = entry else {
+            continue;
+        };
+        let Some(redis::Value::BulkString(id)) = entry_parts.first() else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let mut event_type = None;
+        let mut payload = None;
+        if let Some(redis::Value::Array(fields)) = entry_parts.get(1) {
             let mut index = 0;
             while index + 1 < fields.len() {
                 if let (redis::Value::BulkString(field), redis::Value::BulkString(raw)) =
@@ -74,25 +124,23 @@ pub fn parse_stream_reply(value: &redis::Value) -> Vec<BusMessage> {
                 }
                 index += 2;
             }
-            if let Some(payload) = payload {
-                let event_type = event_type
-                    .or_else(|| {
-                        payload
-                            .get("type")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                messages.push(BusMessage {
-                    id: String::from_utf8_lossy(id).to_string(),
-                    stream: stream_name.clone(),
-                    event_type,
-                    payload,
-                });
-            }
         }
+        let payload = payload.unwrap_or(Value::Null);
+        let event_type = event_type
+            .or_else(|| {
+                payload
+                    .get("type")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        messages.push(BusMessage {
+            id: String::from_utf8_lossy(id).to_string(),
+            stream: stream_name.to_owned(),
+            event_type,
+            payload,
+        });
     }
-    messages
 }
 
 #[cfg(test)]
@@ -135,15 +183,74 @@ mod tests {
         assert!(parse_stream_reply(&redis::Value::Nil).is_empty());
         assert!(parse_stream_reply(&redis::Value::Array(vec![])).is_empty());
         assert!(parse_stream_reply(&redis::Value::Array(vec![redis::Value::Int(1)])).is_empty());
-        // payload 缺失 → 忽略该条
+        // payload 缺失、非合法 JSON、或 Redis 6.2 被裁剪的 [id, Nil] 均保留 id 以供上层识别毒消息并 ACK
         let value = redis::Value::Array(vec![redis::Value::Array(vec![
             redis::Value::BulkString(b"events.x".to_vec()),
-            redis::Value::Array(vec![redis::Value::Array(vec![
-                redis::Value::BulkString(b"1-0".to_vec()),
-                redis::Value::Array(vec![redis::Value::BulkString(b"eventType".to_vec())]),
-            ])]),
+            redis::Value::Array(vec![
+                redis::Value::Array(vec![
+                    redis::Value::BulkString(b"1-0".to_vec()),
+                    redis::Value::Array(vec![redis::Value::BulkString(b"eventType".to_vec())]),
+                ]),
+                redis::Value::Array(vec![
+                    redis::Value::BulkString(b"2-0".to_vec()),
+                    redis::Value::Array(vec![
+                        redis::Value::BulkString(b"eventType".to_vec()),
+                        redis::Value::BulkString(b"task.broken".to_vec()),
+                        redis::Value::BulkString(b"payload".to_vec()),
+                        redis::Value::BulkString(b"{bad-json".to_vec()),
+                    ]),
+                ]),
+                redis::Value::Array(vec![
+                    redis::Value::BulkString(b"3-0".to_vec()),
+                    redis::Value::Nil,
+                ]),
+            ]),
         ])]);
-        assert!(parse_stream_reply(&value).is_empty());
+        let messages = parse_stream_reply(&value);
+        assert_eq!(
+            messages,
+            vec![
+                BusMessage {
+                    id: "1-0".into(),
+                    stream: "events.x".into(),
+                    event_type: String::new(),
+                    payload: Value::Null,
+                },
+                BusMessage {
+                    id: "2-0".into(),
+                    stream: "events.x".into(),
+                    event_type: "task.broken".into(),
+                    payload: Value::Null,
+                },
+                BusMessage {
+                    id: "3-0".into(),
+                    stream: "events.x".into(),
+                    event_type: String::new(),
+                    payload: Value::Null,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_pending_delivery_count_handles_valid_and_invalid_replies() {
+        use redis::Value::{Array, BulkString, Int, Nil};
+        assert_eq!(parse_pending_delivery_count(&Array(vec![])), Some(None));
+        let ok_reply = Array(vec![Array(vec![
+            BulkString(b"1-0".to_vec()),
+            BulkString(b"notify-1".to_vec()),
+            Int(120),
+            Int(5),
+        ])]);
+        assert_eq!(parse_pending_delivery_count(&ok_reply), Some(Some(5)));
+        assert_eq!(parse_pending_delivery_count(&Nil), None);
+        let negative = Array(vec![Array(vec![
+            BulkString(b"1-0".to_vec()),
+            BulkString(b"notify-1".to_vec()),
+            Int(0),
+            Int(-1),
+        ])]);
+        assert_eq!(parse_pending_delivery_count(&negative), None);
     }
 
     #[test]
@@ -161,5 +268,30 @@ mod tests {
         ])]);
         let messages = parse_stream_reply(&value);
         assert_eq!(messages[0].event_type, "im.message.created");
+    }
+
+    #[test]
+    fn autoclaim_accepts_both_versions_and_checks_cursor() {
+        use redis::Value::{Array, BulkString, Nil};
+        let mut parts = vec![BulkString(b"5-0".to_vec()), Array(vec![])];
+        assert_eq!(
+            parse_autoclaim_reply("s", &Array(parts.clone())),
+            Some(("5-0".into(), vec![]))
+        );
+        parts.push(Array(vec![BulkString(b"3-0".to_vec())]));
+        assert_eq!(
+            parse_autoclaim_reply("s", &Array(parts)),
+            Some(("5-0".into(), vec![]))
+        );
+        for cursor in ["", "1", "a-0", "0-b"] {
+            let reply = Array(vec![BulkString(cursor.as_bytes().to_vec()), Array(vec![])]);
+            assert!(parse_autoclaim_reply("s", &reply).is_none());
+        }
+        assert!(parse_autoclaim_reply("s", &Nil).is_none());
+        assert!(parse_autoclaim_reply("s", &Array(vec![Nil, Array(vec![])])).is_none());
+        assert!(
+            parse_autoclaim_reply("s", &Array(vec![BulkString(vec![255]), Array(vec![])]))
+                .is_none()
+        );
     }
 }

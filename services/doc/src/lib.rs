@@ -53,7 +53,11 @@ pub mod config {
                     .get("INTERNAL_SERVICE_SECRET")
                     .cloned()
                     .unwrap_or_else(|| "dev-internal-secret".to_string()),
-                redis_url: map.get("REDIS_URL").cloned(),
+                redis_url: map
+                    .get("REDIS_URL")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string),
             })
         }
     }
@@ -108,8 +112,6 @@ pub mod state {
         pub config: Config,
         /// JWKS 解码 key。
         pub signing_key: RwLock<Option<DecodingKey>>,
-        /// 事件总线（未配置 Redis 时为空）。
-        pub bus: Option<club_bus::Bus>,
     }
 
     impl AppState {
@@ -182,6 +184,15 @@ use tower_http::trace::TraceLayer;
 
 use crate::state::SharedState;
 
+/// 投递最多 50 条到期的文档事件，返回成功投递数。
+pub async fn drain_outbox_once(
+    db: &sea_orm::DatabaseConnection,
+    bus: &club_bus::Bus,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u32, club_common::AppError> {
+    club_bus::outbox::drain_once(db, bus, 50, now).await
+}
+
 /// 构建路由。
 pub fn build_router(state: SharedState) -> Router {
     Router::new()
@@ -194,4 +205,42 @@ pub fn build_router(state: SharedState) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::config::Config;
+
+    #[test]
+    fn config_filters_blank_redis_url() {
+        let base = || {
+            let mut map = HashMap::new();
+            map.insert(
+                "DATABASE_URL".to_string(),
+                "postgres://localhost/test".to_string(),
+            );
+            map
+        };
+        assert_eq!(Config::from_map(base()).unwrap().redis_url, None);
+
+        let mut empty = base();
+        empty.insert("REDIS_URL".to_string(), String::new());
+        assert_eq!(Config::from_map(empty).unwrap().redis_url, None);
+
+        let mut blank = base();
+        blank.insert("REDIS_URL".to_string(), "   \t ".to_string());
+        assert_eq!(Config::from_map(blank).unwrap().redis_url, None);
+
+        let mut valid = base();
+        valid.insert(
+            "REDIS_URL".to_string(),
+            "  redis://127.0.0.1:6379  ".to_string(),
+        );
+        assert_eq!(
+            Config::from_map(valid).unwrap().redis_url.as_deref(),
+            Some("redis://127.0.0.1:6379")
+        );
+    }
 }

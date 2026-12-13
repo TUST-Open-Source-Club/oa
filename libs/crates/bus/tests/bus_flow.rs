@@ -53,7 +53,7 @@ async fn publish_read_and_ack_roundtrip() {
 #[tokio::test]
 async fn blocking_read_longer_than_default_response_timeout() {
     let bus = Bus::connect(&redis_url()).await.expect("连接 Redis");
-    let stream = stream_name("doc.node.created");
+    let stream = stream_name(&unique_group("blocking"));
     let group = unique_group("g");
     bus.ensure_group(&stream, &group).await.expect("建组");
 
@@ -74,4 +74,69 @@ async fn ensure_group_is_idempotent() {
     bus.ensure_group(&stream, &group)
         .await
         .expect("重复建组应幂等");
+}
+
+#[tokio::test]
+async fn approximate_maxlen_trims_old_entries() {
+    let url = redis_url();
+    let bus = Bus::connect(&url).await.unwrap();
+    let kind = unique_group("trim");
+    for i in 0..250 {
+        bus.publish_with_maxlen(&kind, &json!({"i": i}), 10)
+            .await
+            .unwrap();
+    }
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let len: usize = redis::cmd("XLEN")
+        .arg(stream_name(&kind))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!((10..250).contains(&len), "XLEN={len}");
+}
+
+#[tokio::test]
+async fn autoclaim_transfers_idle_pending_message() {
+    let bus = Bus::connect(&redis_url()).await.unwrap();
+    let kind = unique_group("claim");
+    let stream = stream_name(&kind);
+    bus.ensure_group(&stream, "g").await.unwrap();
+    let id = bus.publish(&kind, &json!({"id": 1})).await.unwrap();
+    let read = bus
+        .read_group(&[&stream], "g", "first", 1, 500)
+        .await
+        .unwrap();
+    assert_eq!(read[0].id, id);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let (next, claimed) = bus
+        .autoclaim(&stream, "g", "second", 50, "0-0", 10)
+        .await
+        .unwrap();
+    assert_eq!(next, "0-0");
+    assert_eq!(claimed, read);
+    assert_eq!(
+        bus.pending_delivery_count(&stream, "g", &id).await.unwrap(),
+        Some(2)
+    );
+    bus.ack(&stream, "g", std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.pending_delivery_count(&stream, "g", &id).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn publish_with_zero_maxlen_is_rejected() {
+    let bus = Bus::connect(&redis_url()).await.unwrap();
+    let err = bus
+        .publish_with_maxlen("task.assigned", &json!({"id": 1}), 0)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("max_len"), "err={err}");
 }

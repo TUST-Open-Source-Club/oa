@@ -41,6 +41,27 @@ async fn load_jwks_with_retry(state: &AppState) -> anyhow::Result<()> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("JWKS 加载失败")))
 }
 
+/// 后台连接 Redis 并周期投递文档事件，不阻断 HTTP 启动；单条发布失败由 outbox 安排退避。
+async fn run_outbox_relay(state: SharedState, redis_url: String) {
+    let bus = loop {
+        match club_bus::Bus::connect(&redis_url).await {
+            Ok(bus) => break bus,
+            Err(err) => {
+                tracing::warn!(error = %err, "连接 Redis 失败，2 秒后重试");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
+    tracing::info!("文档 outbox 投递任务已启动");
+    loop {
+        if let Err(err) = doc_service::drain_outbox_once(&state.db, &bus, chrono::Utc::now()).await
+        {
+            tracing::warn!(error = %err, "文档 outbox 投递失败");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// 程序入口。
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -55,25 +76,21 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("数据库迁移失败")?;
 
-    let bus = match &config.redis_url {
-        Some(url) => Some(
-            club_bus::Bus::connect(url)
-                .await
-                .context("连接 Redis 失败")?,
-        ),
-        None => None,
-    };
     let state = SharedState::new(AppState {
         db: database,
         config,
         signing_key: RwLock::new(None),
-        bus,
     });
     load_jwks_with_retry(&state).await?;
 
     let listener = TcpListener::bind(&state.config.bind_addr)
         .await
         .with_context(|| format!("监听 {} 失败", state.config.bind_addr))?;
+    if let Some(redis_url) = state.config.redis_url.clone() {
+        tokio::spawn(run_outbox_relay(state.clone(), redis_url));
+    } else {
+        tracing::warn!("未配置 REDIS_URL，文档 outbox 投递任务未启动");
+    }
     tracing::info!(addr = %state.config.bind_addr, "HTTP 服务已就绪");
     axum::serve(listener, build_router(state))
         .with_graceful_shutdown(async {

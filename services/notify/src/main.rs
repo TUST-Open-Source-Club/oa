@@ -104,7 +104,11 @@ async fn main() -> anyhow::Result<()> {
     // 配置了 Redis 时启用事件总线消费者
     if let Some(redis_url) = state.config.redis_url.clone() {
         let consumer_state = state.clone();
-        let consumer_name = format!("notify-{}", std::process::id());
+        let consumer_name = format!(
+            "notify-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::now_v7().simple().to_string()[..8]
+        );
         tokio::spawn(async move {
             notify_service::consumer::run(consumer_state, redis_url, consumer_name).await;
         });

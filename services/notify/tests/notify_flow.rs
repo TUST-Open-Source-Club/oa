@@ -526,3 +526,263 @@ async fn multi_channel_fallback_chain() {
     assert_eq!(app.fcm.count(), 1, "厂商失败后应尝试 FCM");
     assert_eq!(app.ntfy.count(), 1, "FCM 失败后应兜底 ntfy");
 }
+
+#[tokio::test]
+async fn reclaim_retries_deduplicates_and_acks_pending_events() {
+    use club_bus::{stream_name, Bus};
+    use notify_service::{consumer::reclaim_pending_once, repo};
+
+    let app = spawn().await;
+    let user = Uuid::now_v7();
+    let url = std::env::var("REDIS_TEST_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+    let bus = Bus::connect(&url).await.unwrap();
+    let kind = format!("test-{user}.assigned");
+    let stream = stream_name(&kind);
+    let streams = &[stream.as_str()];
+    bus.ensure_group(&stream, "notify").await.unwrap();
+    let payload = event(&[user], &kind, None);
+    // 标题超过 notifications.title 的 200 字符限制，触发真实落库失败。
+    let mut rejected = event(&[user], &kind, None);
+    rejected["title"] = json!("x".repeat(201));
+    for body in [&payload, &rejected, &payload, &json!({"bad": true})] {
+        bus.publish(&kind, body).await.unwrap();
+    }
+    let read = bus
+        .read_group(streams, "notify", "failed", 10, 500)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 4);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    reclaim_pending_once(&app.state, &bus, streams, "notify", "retry", 20, 1)
+        .await
+        .unwrap();
+    assert_eq!(repo::unread_count(&app.state.db, user).await.unwrap(), 1);
+    assert_eq!(app.ntfy.count(), 1);
+    let (_, pending) = bus
+        .autoclaim(&stream, "notify", "check", 0, "0-0", 10)
+        .await
+        .unwrap();
+    assert_eq!(pending, [read[1].clone()], "仅落库失败的消息保留待确认状态");
+    bus.ack(&stream, "notify", &[read[1].id.clone()])
+        .await
+        .unwrap();
+}
+
+/// 通过原生 RESP2 发送 XADD，用于构造缺少 payload 或非 JSON 的损坏流条目。
+async fn xadd_raw_entry(redis_url: &str, stream: &str, fields: &[(&str, &str)]) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let addr = redis_url
+        .trim_start_matches("redis://")
+        .split('/')
+        .next()
+        .unwrap()
+        .rsplit('@')
+        .next()
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("连接测试 Redis");
+    let mut args = vec!["XADD", stream, "*"];
+    for (key, value) in fields {
+        args.push(key);
+        args.push(value);
+    }
+    let mut command = format!("*{}\r\n", args.len());
+    for arg in args {
+        command.push_str(&format!("${}\r\n{arg}\r\n", arg.len()));
+    }
+    tcp.write_all(command.as_bytes()).await.expect("发送 XADD");
+    let mut reader = BufReader::new(tcp);
+    let mut header = String::new();
+    reader
+        .read_line(&mut header)
+        .await
+        .expect("读取 XADD 响应头");
+    assert!(header.starts_with('$'), "非预期 XADD 响应: {header}");
+    let mut id = String::new();
+    reader.read_line(&mut id).await.expect("读取消息 ID");
+    id.trim().to_string()
+}
+
+#[tokio::test]
+async fn reclaim_isolates_stream_errors_and_processes_healthy_stream() {
+    use club_bus::{stream_name, Bus};
+    use notify_service::{consumer::reclaim_pending_once, repo};
+
+    let app = spawn().await;
+    let user = Uuid::now_v7();
+    let url = std::env::var("REDIS_TEST_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+    let bus = Bus::connect(&url).await.unwrap();
+    let missing_stream = format!("events.missing-{user}");
+    let healthy_kind = format!("healthy-{user}.assigned");
+    let healthy_stream = stream_name(&healthy_kind);
+    bus.ensure_group(&healthy_stream, "notify").await.unwrap();
+
+    let payload = event(&[user], &healthy_kind, None);
+    bus.publish(&healthy_kind, &payload).await.unwrap();
+    bus.publish(&healthy_kind, &payload).await.unwrap();
+    let read = bus
+        .read_group(&[healthy_stream.as_str()], "notify", "failed", 10, 500)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 2);
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let streams = &[missing_stream.as_str(), healthy_stream.as_str()];
+    let err = reclaim_pending_once(&app.state, &bus, streams, "notify", "retry", 20, 10)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("NOGROUP") || !err.to_string().is_empty(),
+        "缺失消费组应返回错误: {err}"
+    );
+    assert_eq!(repo::unread_count(&app.state.db, user).await.unwrap(), 1);
+    assert_eq!(app.ntfy.count(), 1);
+    let (_, pending) = bus
+        .autoclaim(&healthy_stream, "notify", "check", 0, "0-0", 10)
+        .await
+        .unwrap();
+    assert!(pending.is_empty(), "健康流消息应全部完成认领与 ACK");
+}
+
+#[tokio::test]
+async fn reclaim_acks_malformed_and_exhausted_messages() {
+    use club_bus::{stream_name, Bus};
+    use notify_service::consumer::{reclaim_pending_once, MAX_DELIVERY_ATTEMPTS};
+
+    let app = spawn().await;
+    let user = Uuid::now_v7();
+    let url = std::env::var("REDIS_TEST_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+    let bus = Bus::connect(&url).await.unwrap();
+    let kind = format!("poison-{user}.assigned");
+    let stream = stream_name(&kind);
+    let streams = &[stream.as_str()];
+    bus.ensure_group(&stream, "notify").await.unwrap();
+
+    let missing_payload_id = xadd_raw_entry(&url, &stream, &[("eventType", "task.missing")]).await;
+    let bad_json_id = xadd_raw_entry(
+        &url,
+        &stream,
+        &[("eventType", "task.bad"), ("payload", "{not-json")],
+    )
+    .await;
+    let mut rejected = event(&[user], &kind, None);
+    rejected["title"] = json!("x".repeat(201));
+    let rejected_id = bus.publish(&kind, &rejected).await.unwrap();
+
+    let read = bus
+        .read_group(streams, "notify", "failed", 10, 500)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 3);
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    reclaim_pending_once(&app.state, &bus, streams, "notify", "retry-1", 20, 10)
+        .await
+        .unwrap();
+    // 缺 payload 与非法 JSON 的两条毒消息应立即被 ACK 出 PEL
+    assert_eq!(
+        bus.pending_delivery_count(&stream, "notify", &missing_payload_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        bus.pending_delivery_count(&stream, "notify", &bad_json_id)
+            .await
+            .unwrap(),
+        None
+    );
+    // 永久失败消息此时投递次数为 2（< MAX_DELIVERY_ATTEMPTS），仍保留在 PEL 中
+    assert_eq!(
+        bus.pending_delivery_count(&stream, "notify", &rejected_id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // 继续重试直至达到 MAX_DELIVERY_ATTEMPTS，强制 ACK 出 PEL
+    for round in 3..=MAX_DELIVERY_ATTEMPTS {
+        reclaim_pending_once(
+            &app.state,
+            &bus,
+            streams,
+            "notify",
+            &format!("retry-{round}"),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+        let expected = if round < MAX_DELIVERY_ATTEMPTS {
+            Some(round)
+        } else {
+            None
+        };
+        assert_eq!(
+            bus.pending_delivery_count(&stream, "notify", &rejected_id)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let (_, pending) = bus
+        .autoclaim(&stream, "notify", "check", 0, "0-0", 10)
+        .await
+        .unwrap();
+    assert!(pending.is_empty(), "达到投递上限后 PEL 应清空");
+}
+
+#[tokio::test]
+async fn reclaim_caps_pages_per_stream_per_round() {
+    use club_bus::{stream_name, Bus};
+    use notify_service::{
+        consumer::{reclaim_pending_once, MAX_RECLAIM_PAGES},
+        repo,
+    };
+
+    let app = spawn().await;
+    let user = Uuid::now_v7();
+    let url = std::env::var("REDIS_TEST_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".into());
+    let bus = Bus::connect(&url).await.unwrap();
+    let kind = format!("cap-{user}.assigned");
+    let stream = stream_name(&kind);
+    let streams = &[stream.as_str()];
+    bus.ensure_group(&stream, "notify").await.unwrap();
+
+    let total = MAX_RECLAIM_PAGES + 2;
+    for _ in 0..total {
+        bus.publish(&kind, &event(&[user], &kind, None))
+            .await
+            .unwrap();
+    }
+    let read = bus
+        .read_group(streams, "notify", "failed", total + 5, 500)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), total);
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    reclaim_pending_once(&app.state, &bus, streams, "notify", "retry", 20, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo::unread_count(&app.state.db, user).await.unwrap(),
+        MAX_RECLAIM_PAGES as i64,
+        "单轮认领受 MAX_RECLAIM_PAGES 限制"
+    );
+
+    reclaim_pending_once(&app.state, &bus, streams, "notify", "retry", 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo::unread_count(&app.state.db, user).await.unwrap(),
+        total as i64
+    );
+    let (_, pending) = bus
+        .autoclaim(&stream, "notify", "check", 0, "0-0", 10)
+        .await
+        .unwrap();
+    assert!(pending.is_empty());
+}
