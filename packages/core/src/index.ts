@@ -1,5 +1,5 @@
 /**
- * @club-oa/core：前端共享核心（API 客户端与通用工具）。
+ * @club-oa/core：前端共享核心（API 错误类型）。
  */
-export { ApiError, createApiClient } from './api'
-export type { ApiClient, ApiClientOptions, ProblemDetails, RequestOptions } from './api'
+export { ApiError } from './api'
+export type { ProblemDetails } from './api'
