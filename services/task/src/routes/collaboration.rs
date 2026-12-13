@@ -88,8 +88,22 @@ pub async fn undo_change(
     } else {
         let task_id: Uuid = entry.entity_id.parse().map_err(AppError::internal)?;
         let model = load_task_for_member(&state, user_id, task_id).await?;
+        let target_column = match before
+            .get("columnId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<Uuid>().ok())
+            .filter(|&column_id| column_id != model.column_id)
+        {
+            Some(column_id) => Some(
+                repo::find_column(&state.db, column_id)
+                    .await?
+                    .filter(|column| column.project_id == model.project_id)
+                    .ok_or_else(|| AppError::not_found("TASK_COLUMN_NOT_FOUND", "看板列不存在"))?,
+            ),
+            None => None,
+        };
         let assignees = snapshot_assignees(&before);
-        let updated = repo::update_task(
+        let mut updated = repo::update_task(
             &state.db,
             &model,
             before
@@ -111,6 +125,9 @@ pub async fn undo_change(
         )
         .await?;
         repo::set_task_assignees(&state.db, updated.id, &assignees, now).await?;
+        if let Some(target) = target_column {
+            updated = repo::move_task(&state.db, &updated, &target, now).await?;
+        }
         let status = before
             .get("status")
             .and_then(serde_json::Value::as_str)

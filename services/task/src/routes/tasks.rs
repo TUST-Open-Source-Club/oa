@@ -126,7 +126,7 @@ pub(super) async fn create_task_core(
     if assignees.is_empty() {
         assignees.extend(input.assignee_id);
     }
-    assignees.dedup();
+    let assignees: Vec<_> = repo::unique_assignees(&assignees).collect();
     let model = repo::create_task(
         &state.db,
         project_id,
@@ -224,8 +224,8 @@ pub async fn update_task(
         old_assignees
     };
     let mut replaced: Option<Vec<Uuid>> = None;
-    let assignee_field = if let Some(mut list) = input.assignee_ids {
-        list.dedup();
+    let assignee_field = if let Some(list) = input.assignee_ids {
+        let list: Vec<_> = repo::unique_assignees(&list).collect();
         let first = list.first().copied();
         replaced = Some(list);
         Some(first)
@@ -336,36 +336,58 @@ pub async fn update_task_status(
     let model = load_task_for_member(&state, user_id, task_id).await?;
     let before_snapshot = task_snapshot(&state, &model).await?;
     let updated = repo::update_task_status(&state.db, &model, &input.status, state.now()).await?;
-    let after_snapshot = task_snapshot(&state, &updated).await?;
+    finish_transition(
+        &state,
+        user_id,
+        &model.status,
+        &updated,
+        before_snapshot,
+        "status",
+    )
+    .await
+}
+
+async fn finish_transition(
+    state: &SharedState,
+    user_id: Uuid,
+    old_status: &str,
+    updated: &task::Model,
+    before_snapshot: Value,
+    action: &str,
+) -> Result<Json<TaskDto>, AppError> {
+    let after_snapshot = task_snapshot(state, updated).await?;
     let _ = club_bus::audit::record(
         &state.db,
         "task",
         &updated.id.to_string(),
-        "status",
+        action,
         Some(before_snapshot),
         Some(after_snapshot),
         Some(user_id),
         state.now(),
     )
     .await;
-    if input.status == "done" {
-        let board = board_of_task(&state, &updated).await?;
-        run_automations(&state, &board, &updated, "task.completed", user_id).await;
+    if old_status == updated.status {
+        return Ok(Json(task_dto(state, updated).await?));
     }
-    if matches!(input.status.as_str(), "done" | "terminated") {
+    if updated.status == "done" {
+        let board = board_of_task(state, updated).await?;
+        run_automations(state, &board, updated, "task.completed", user_id).await;
+    }
+    if matches!(updated.status.as_str(), "done" | "terminated") {
         let mut targets = repo::list_task_assignees(&state.db, updated.id).await?;
         if targets.is_empty() {
             targets.extend(updated.assignee_id);
         }
         targets.retain(|id| *id != user_id);
         if !targets.is_empty() {
-            let event_type = if input.status == "done" {
+            let event_type = if updated.status == "done" {
                 "task.completed"
             } else {
                 "task.terminated"
             };
             enqueue_event(
-                &state,
+                state,
                 event_type,
                 user_id,
                 targets,
@@ -377,7 +399,7 @@ pub async fn update_task_status(
             .await;
         }
     }
-    Ok(Json(task_dto(&state, &updated).await?))
+    Ok(Json(task_dto(state, updated).await?))
 }
 
 /// `POST /tasks/{id}/claim`：认领任务（把自己加入负责人）。
@@ -469,6 +491,15 @@ pub async fn move_task(
             }
         }
     }
+    let before_snapshot = task_snapshot(&state, &model).await?;
     let moved = repo::move_task(&state.db, &model, &target, state.now()).await?;
-    Ok(Json(task_dto(&state, &moved).await?))
+    finish_transition(
+        &state,
+        user_id,
+        &model.status,
+        &moved,
+        before_snapshot,
+        "move",
+    )
+    .await
 }

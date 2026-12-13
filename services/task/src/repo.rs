@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -291,7 +291,7 @@ pub async fn update_project(
     active.update(db).await.map_err(map_db_err)
 }
 
-/// 删除项目：级联任务（负责人/附件/子任务/评论）、看板列与成员。
+/// 删除项目：级联任务（负责人/附件/子任务/评论）、看板、看板列与成员。
 pub async fn delete_project(db: &DatabaseConnection, project_id: Uuid) -> Result<(), AppError> {
     use crate::entity::{comment, subtask, task_assignee, task_attachment};
     let task_ids: Vec<Uuid> = task::Entity::find()
@@ -331,6 +331,11 @@ pub async fn delete_project(db: &DatabaseConnection, project_id: Uuid) -> Result
     }
     column::Entity::delete_many()
         .filter(column::Column::ProjectId.eq(project_id))
+        .exec(db)
+        .await
+        .map_err(map_db_err)?;
+    board::Entity::delete_many()
+        .filter(board::Column::ProjectId.eq(project_id))
         .exec(db)
         .await
         .map_err(map_db_err)?;
@@ -443,11 +448,13 @@ pub async fn move_task(
     let mut active: task::ActiveModel = task.clone().into();
     active.column_id = Set(target.id);
     active.position = Set(max.unwrap_or(0) + 1);
-    active.completed_at = Set(if target.is_done {
-        Some(now.fixed_offset())
-    } else {
-        None
-    });
+    if target.is_done && task.status != "terminated" {
+        active.status = Set("done".into());
+        active.completed_at = Set(task.completed_at.or(Some(now.fixed_offset())));
+    } else if !target.is_done && task.status == "done" {
+        active.status = Set("active".into());
+        active.completed_at = Set(None);
+    }
     active.updated_at = Set(now.fixed_offset());
     active.update(db).await.map_err(map_db_err)
 }
@@ -468,9 +475,20 @@ pub async fn my_tasks(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let assigned = task_assignee::Entity::find()
+        .select_only()
+        .column(task_assignee::Column::TaskId)
+        .filter(task_assignee::Column::UserId.eq(user_id))
+        .into_query();
     let mut select = task::Entity::find()
         .filter(task::Column::ProjectId.is_in(ids))
-        .filter(task::Column::AssigneeId.eq(user_id));
+        .filter(task::Column::ArchivedAt.is_null())
+        .filter(task::Column::Status.ne("terminated"))
+        .filter(
+            sea_orm::Condition::any()
+                .add(task::Column::AssigneeId.eq(user_id))
+                .add(task::Column::Id.in_subquery(assigned)),
+        );
     if let Some(due_before) = due_before {
         // NULL 截止时间自然不满足 lte
         select = select.filter(task::Column::DueAt.lte(due_before.fixed_offset()));
@@ -569,6 +587,11 @@ pub async fn list_comments(
         .map_err(map_db_err)
 }
 
+pub(crate) fn unique_assignees(ids: &[Uuid]) -> impl Iterator<Item = Uuid> + '_ {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter().copied().filter(move |id| seen.insert(*id))
+}
+
 /// 覆盖任务负责人（先清空再写入）。
 pub async fn set_task_assignees(
     db: &DatabaseConnection,
@@ -576,23 +599,23 @@ pub async fn set_task_assignees(
     user_ids: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    use crate::entity::task_assignee;
+    let txn = db.begin().await.map_err(map_db_err)?;
     task_assignee::Entity::delete_many()
         .filter(task_assignee::Column::TaskId.eq(task_id))
-        .exec(db)
+        .exec(&txn)
         .await
         .map_err(map_db_err)?;
-    for user_id in user_ids {
+    for user_id in unique_assignees(user_ids) {
         task_assignee::ActiveModel {
             task_id: Set(task_id),
-            user_id: Set(*user_id),
+            user_id: Set(user_id),
             assigned_at: Set(now.fixed_offset()),
         }
-        .insert(db)
+        .insert(&txn)
         .await
         .map_err(map_db_err)?;
     }
-    Ok(())
+    txn.commit().await.map_err(map_db_err)
 }
 
 /// 任务负责人列表。
@@ -603,6 +626,8 @@ pub async fn list_task_assignees(
     use crate::entity::task_assignee;
     let rows = task_assignee::Entity::find()
         .filter(task_assignee::Column::TaskId.eq(task_id))
+        .order_by_asc(task_assignee::Column::AssignedAt)
+        .order_by_asc(task_assignee::Column::UserId)
         .all(db)
         .await
         .map_err(map_db_err)?;
@@ -619,7 +644,7 @@ pub async fn update_task_status(
     let mut active: task::ActiveModel = task.clone().into();
     active.status = Set(status.to_string());
     active.completed_at = Set(if status == "done" {
-        Some(now.fixed_offset())
+        task.completed_at.or(Some(now.fixed_offset()))
     } else {
         None
     });

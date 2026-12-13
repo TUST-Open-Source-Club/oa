@@ -147,21 +147,24 @@ pub async fn create_task_from_template(
         .filter(|value| !value.is_empty())
         .unwrap_or(&template.title)
         .to_string();
-    let model = repo::create_task(
-        &state.db,
-        board.project_id,
-        column.id,
-        &title,
-        &template.description_md,
-        None,
-        "normal",
-        None,
-        None,
+    create_task_core(
+        &state,
         user_id,
-        state.now(),
+        board.project_id,
+        column,
+        CreateTaskRequest {
+            title,
+            description_md: Some(template.description_md),
+            column_id: None,
+            assignee_id: None,
+            assignee_ids: None,
+            priority: None,
+            due_at: None,
+            start_at: None,
+            event_id: None,
+        },
     )
-    .await?;
-    Ok((StatusCode::CREATED, Json(task_dto(&state, &model).await?)))
+    .await
 }
 
 /// 自动化规则 DTO。

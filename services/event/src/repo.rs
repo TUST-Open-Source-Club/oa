@@ -479,19 +479,37 @@ pub async fn bump_code_attempts(
 /// 回写活动的筹备项目/看板（幂等）。
 pub async fn set_event_checklist(
     db: &DatabaseConnection,
-    model: &event::Model,
+    event_id: Uuid,
     project_id: Uuid,
     board_id: Uuid,
     template_key: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<event::Model, AppError> {
-    let mut active: event::ActiveModel = model.clone().into();
-    active.task_project_id = Set(Some(project_id));
-    active.task_board_id = Set(Some(board_id));
-    if let Some(key) = template_key {
-        active.checklist_template = Set(Some(key.to_string()));
+    let active = event::ActiveModel {
+        task_project_id: Set(Some(project_id)),
+        task_board_id: Set(Some(board_id)),
+        checklist_template: Set(template_key.map(str::to_owned)),
+        updated_at: Set(now.fixed_offset()),
+        ..Default::default()
+    };
+    event::Entity::update_many()
+        .set(active)
+        .filter(event::Column::Id.eq(event_id))
+        .filter(event::Column::TaskProjectId.is_null())
+        .filter(event::Column::TaskBoardId.is_null())
+        .exec(db)
+        .await
+        .map_err(map_db_err)?;
+    let bound = find_event(db, event_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("EVENT_NOT_FOUND", "活动不存在"))?;
+    if bound.task_project_id != Some(project_id) || bound.task_board_id != Some(board_id) {
+        return Err(AppError::conflict(
+            "EVENT_CHECKLIST_EXISTS",
+            "活动已关联其他筹备清单",
+        ));
     }
-    active.updated_at = Set(chrono::Utc::now().fixed_offset());
-    active.update(db).await.map_err(map_db_err)
+    Ok(bound)
 }
 
 /// 活动管理员列表。

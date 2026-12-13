@@ -309,3 +309,343 @@ async fn created_rule_and_validation() {
     .await;
     assert!(list.expect(StatusCode::OK).as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn issue3_move_completes_once_and_reopens() {
+    let app = spawn().await;
+    let token = issue_token(&app, Uuid::now_v7());
+    let (_, board, column) = setup(&app, &token).await;
+    let cols = request(
+        &app.app,
+        "GET",
+        &format!("/api/v1/task/boards/{board}/columns"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    let done = &cols[2]["id"];
+    create_rule(
+        &app,
+        &token,
+        &board,
+        json!({"trigger":"task.completed","action":"notify_assignees"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    let task = create_task(
+        &app,
+        &token,
+        &column,
+        json!({"title":"Move","assigneeIds":[Uuid::now_v7()]}),
+    )
+    .await;
+    let url = format!("/api/v1/task/tasks/{task}");
+    let move_url = format!("{url}/move");
+    let move_to = |body| request(&app.app, "POST", &move_url, Some(&token), Some(body));
+    let finish = json!({"columnId":done});
+    let moved = move_to(&finish).await.expect(StatusCode::OK);
+    assert_eq!(moved["status"], "done");
+    assert!(!moved["completedAt"].is_null());
+    let changes = request(
+        &app.app,
+        "GET",
+        &format!("{url}/changes"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(changes[0]["action"], "move");
+    assert_eq!(changes[0]["before"]["status"], "active");
+    assert_eq!(changes[0]["after"]["status"], "done");
+    assert_eq!(&changes[0]["after"]["columnId"], done);
+    assert_eq!(
+        move_to(&finish).await.expect(StatusCode::OK)["completedAt"],
+        moved["completedAt"]
+    );
+    let rows = club_bus::outbox::fetch_due(&app.state.db, 200, app.state.now())
+        .await
+        .unwrap();
+    for kind in ["task.completed", "task.rule_triggered"] {
+        assert_eq!(rows.iter().filter(|row| row.event_type == kind).count(), 1);
+    }
+    let reopen = json!({"columnId":column});
+    let active = move_to(&reopen).await.expect(StatusCode::OK);
+    assert_eq!(active["status"], "active");
+    assert!(active["completedAt"].is_null());
+    request(
+        &app.app,
+        "POST",
+        &format!("{url}/status"),
+        Some(&token),
+        Some(&json!({"status":"terminated"})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let terminated = move_to(&finish).await.expect(StatusCode::OK);
+    assert_eq!(terminated["status"], "terminated");
+    assert!(terminated["completedAt"].is_null());
+}
+
+#[tokio::test]
+async fn issue3_template_respects_rules_and_limit() {
+    let app = spawn().await;
+    let token = issue_token(&app, Uuid::now_v7());
+    let (_, board, column) = setup(&app, &token).await;
+    let label = create_label(&app, &token, &board).await;
+    create_rule(
+        &app,
+        &token,
+        &board,
+        json!({"trigger":"task.created","action":"add_label","labelId":label}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    let template = request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/boards/{board}/templates"),
+        Some(&token),
+        Some(&json!({"name":"Test","title":"Template","descriptionMd":"details"})),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    let url = format!("/api/v1/task/columns/{column}");
+    request(
+        &app.app,
+        "PATCH",
+        &url,
+        Some(&token),
+        Some(&json!({"wipLimit":1})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let create_url = format!("{url}/tasks/from-template");
+    let body = json!({"templateId":template["id"]});
+    let create = || request(&app.app, "POST", &create_url, Some(&token), Some(&body));
+    let card = create().await.expect(StatusCode::CREATED);
+    assert_eq!(
+        create().await.expect(StatusCode::UNPROCESSABLE_ENTITY)["code"],
+        "TASK_WIP_LIMIT"
+    );
+    let detail = request(
+        &app.app,
+        "GET",
+        &format!("/api/v1/task/tasks/{}", card["id"].as_str().unwrap()),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(detail["labels"][0]["id"], label);
+}
+
+#[tokio::test]
+async fn issue3_secondary_assignee_sees_deduplicated_task() {
+    let app = spawn().await;
+    let owner = Uuid::now_v7();
+    let peer = Uuid::now_v7();
+    let token = issue_token(&app, owner);
+    let (project, _, column) = setup(&app, &token).await;
+    request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/projects/{project}/members"),
+        Some(&token),
+        Some(&json!({"userIds":[peer]})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let id = create_task(
+        &app,
+        &token,
+        &column,
+        json!({"title":"Shared","assigneeIds":[owner,peer,owner]}),
+    )
+    .await;
+    let mine = request(
+        &app.app,
+        "GET",
+        "/api/v1/task/my/tasks",
+        Some(&issue_token(&app, peer)),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(mine[0]["id"], id);
+    assert_eq!(mine[0]["assigneeId"], owner.to_string());
+    let updated = request(
+        &app.app,
+        "PATCH",
+        &format!("/api/v1/task/tasks/{id}"),
+        Some(&token),
+        Some(&json!({"assigneeIds":[peer,owner,peer]})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(updated["assigneeId"], peer.to_string());
+    assert_eq!(updated["assigneeIds"], json!([peer, owner]));
+}
+
+#[tokio::test]
+async fn issue3_my_tasks_excludes_archived_and_terminated() {
+    let app = spawn().await;
+    let owner = Uuid::now_v7();
+    let token = issue_token(&app, owner);
+    let (_, _, column) = setup(&app, &token).await;
+
+    let active_id = create_task(
+        &app,
+        &token,
+        &column,
+        json!({"title": "Active", "assigneeIds": [owner]}),
+    )
+    .await;
+    let archived_id = create_task(
+        &app,
+        &token,
+        &column,
+        json!({"title": "Archived", "assigneeIds": [owner]}),
+    )
+    .await;
+    let terminated_id = create_task(
+        &app,
+        &token,
+        &column,
+        json!({"title": "Terminated", "assigneeIds": [owner]}),
+    )
+    .await;
+
+    request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/tasks/{archived_id}/archive"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/tasks/{terminated_id}/status"),
+        Some(&token),
+        Some(&json!({"status": "terminated"})),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    let mine = request(&app.app, "GET", "/api/v1/task/my/tasks", Some(&token), None)
+        .await
+        .expect(StatusCode::OK);
+    let ids: Vec<&str> = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![active_id.as_str()]);
+}
+
+#[tokio::test]
+async fn issue3_repeat_done_status_preserves_completed_at() {
+    let app = spawn().await;
+    let token = issue_token(&app, Uuid::now_v7());
+    let (_, _, column) = setup(&app, &token).await;
+    let task_id = create_task(&app, &token, &column, json!({"title": "Idempotent done"})).await;
+    let status_url = format!("/api/v1/task/tasks/{task_id}/status");
+
+    let first = request(
+        &app.app,
+        "POST",
+        &status_url,
+        Some(&token),
+        Some(&json!({"status": "done"})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert!(!first["completedAt"].is_null());
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let second = request(
+        &app.app,
+        "POST",
+        &status_url,
+        Some(&token),
+        Some(&json!({"status": "done"})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(second["completedAt"], first["completedAt"]);
+}
+
+#[tokio::test]
+async fn issue3_undo_move_restores_column_and_status() {
+    let app = spawn().await;
+    let token = issue_token(&app, Uuid::now_v7());
+    let (_, board, column) = setup(&app, &token).await;
+    let cols = request(
+        &app.app,
+        "GET",
+        &format!("/api/v1/task/boards/{board}/columns"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    let done = cols[2]["id"].as_str().unwrap();
+
+    let task_id = create_task(&app, &token, &column, json!({"title": "Undo move"})).await;
+    let moved = request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/tasks/{task_id}/move"),
+        Some(&token),
+        Some(&json!({"columnId": done})),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(moved["columnId"], done);
+    assert_eq!(moved["status"], "done");
+    assert!(!moved["completedAt"].is_null());
+
+    let changes = request(
+        &app.app,
+        "GET",
+        &format!("/api/v1/task/tasks/{task_id}/changes"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(changes[0]["action"], "move");
+    let change_id = changes[0]["id"].as_str().unwrap();
+
+    let undone = request(
+        &app.app,
+        "POST",
+        &format!("/api/v1/task/changes/{change_id}/undo"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(undone["columnId"], column);
+    assert_eq!(undone["status"], "active");
+    assert!(undone["completedAt"].is_null());
+
+    let detail = request(
+        &app.app,
+        "GET",
+        &format!("/api/v1/task/tasks/{task_id}"),
+        Some(&token),
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(detail["columnId"], column);
+    assert_eq!(detail["status"], "active");
+    assert!(detail["completedAt"].is_null());
+}

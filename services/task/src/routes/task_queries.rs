@@ -183,8 +183,16 @@ pub(super) async fn task_dto(
     model: &task::Model,
 ) -> Result<TaskDto, AppError> {
     let mut dto = TaskDto::from(model);
-    let assignees = repo::list_task_assignees(&state.db, model.id).await?;
+    let mut assignees = repo::list_task_assignees(&state.db, model.id).await?;
     if !assignees.is_empty() {
+        if let Some(primary) = model.assignee_id {
+            if let Some(pos) = assignees.iter().position(|&id| id == primary) {
+                if pos > 0 {
+                    assignees.remove(pos);
+                    assignees.insert(0, primary);
+                }
+            }
+        }
         dto.assignee_ids = assignees.iter().map(|id| id.to_string()).collect();
         dto.assignee_id = assignees.first().map(|id| id.to_string());
     }

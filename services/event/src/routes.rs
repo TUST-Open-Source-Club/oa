@@ -184,18 +184,14 @@ pub async fn put_event_checklist(
     Json(input): Json<EventChecklistRequest>,
 ) -> Result<Json<EventDto>, AppError> {
     let user_id = user_id_of(&auth)?;
-    let model = load_event_for_admin(&state, user_id, event_id).await?;
-    if model.task_board_id == Some(input.board_id)
-        && model.task_project_id == Some(input.project_id)
-    {
-        return Ok(Json(event_dto(&model)));
-    }
+    load_event_for_admin(&state, user_id, event_id).await?;
     let updated = repo::set_event_checklist(
         &state.db,
-        &model,
+        event_id,
         input.project_id,
         input.board_id,
         input.template_key.as_deref(),
+        state.now(),
     )
     .await?;
     Ok(Json(event_dto(&updated)))
