@@ -197,10 +197,21 @@ pub async fn list_conversations(
 ) -> Result<Json<Vec<ConversationDto>>, AppError> {
     let user_id = user_id_of(&auth)?;
     let rows = repo::list_conversations(&state.db, user_id).await?;
+    if rows.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let ids: Vec<_> = rows.iter().map(|row| row.conversation.id).collect();
+    let unread: Vec<_> = rows
+        .iter()
+        .filter(|row| repo::unread_for(&row.conversation, &row.member) > 0)
+        .map(|row| (row.conversation.id, row.member.last_read_seq))
+        .collect();
+    let members = repo::members_for_conversations(&state.db, &ids).await?;
+    let last = repo::last_messages_for_conversations(&state.db, &ids).await?;
+    let mentions = repo::unread_mention_conversations(&state.db, user_id, &unread).await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let members = repo::list_members(&state.db, row.conversation.id).await?;
-        let last = repo::list_messages(&state.db, row.conversation.id, None, 1).await?;
+        let id = row.conversation.id;
         items.push(ConversationDto {
             id: row.conversation.id.to_string(),
             kind: row.conversation.r#type.clone(),
@@ -208,13 +219,7 @@ pub async fn list_conversations(
             notice: row.conversation.notice.clone(),
             only_admins_speak: row.conversation.only_admins_speak,
             unread: repo::unread_for(&row.conversation, &row.member),
-            has_mention: repo::has_unread_mention(
-                &state.db,
-                row.conversation.id,
-                user_id,
-                row.member.last_read_seq,
-            )
-            .await?,
+            has_mention: mentions.contains(&id),
             muted: row.member.muted,
             notify_level: row.member.notify_level.clone(),
             pinned: row.member.pinned,
@@ -224,8 +229,13 @@ pub async fn list_conversations(
                 .iter()
                 .map(|id| id.to_string())
                 .collect(),
-            member_ids: members.iter().map(|m| m.user_id.to_string()).collect(),
-            last_message: last.first().map(|item| message_dto(&state, item)),
+            member_ids: members
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .map(ToString::to_string)
+                .collect(),
+            last_message: last.get(&id).map(|item| message_dto(&state, item)),
             updated_at: row.conversation.updated_at,
         });
     }

@@ -233,3 +233,95 @@ async fn dependency_validation() {
         .await
         .expect(StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn board_list_query_count_is_constant() {
+    use std::sync::atomic::Ordering;
+    use task_service::repo;
+    let (app, count) = spawn_counted().await;
+    let db = &app.state.db;
+    let user = Uuid::now_v7();
+    let token = issue_token(&app, user);
+    let (_, board, column) = setup(&app, &token).await;
+    let now = app.state.now();
+    let label = repo::create_label(db, board.parse().unwrap(), "batch", "#abcdef", now)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    let mut counts = Vec::new();
+    let mut ids = Vec::new();
+    for n in 1..=30 {
+        let id: Uuid = create_task(&app, &token, &column, &format!("task {n}"))
+            .await
+            .parse()
+            .unwrap();
+        assert!(repo::spent_minutes_for_tasks(db, &[id])
+            .await
+            .unwrap()
+            .is_empty());
+        repo::set_task_assignees(db, id, &[user, Uuid::now_v7()], now)
+            .await
+            .unwrap();
+        repo::attach_label(db, id, label.id).await.unwrap();
+        if n >= 3 {
+            for blocker in [ids[1], ids[0]] {
+                repo::add_dependency(db, id, blocker).await.unwrap();
+            }
+        }
+        for minutes in [n, 10] {
+            repo::create_time_entry(db, id, user, minutes, "", now.date_naive(), now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            repo::spent_minutes_for_tasks(db, &[id])
+                .await
+                .unwrap()
+                .get(&id)
+                .copied(),
+            Some(i64::from(n + 10))
+        );
+        ids.push(id);
+        let dto = request(
+            &app.app,
+            "GET",
+            &format!("/api/v1/task/tasks/{id}"),
+            Some(&token),
+            None,
+        )
+        .await
+        .expect(StatusCode::OK);
+        assert_eq!(dto["spentMinutes"], n + 10);
+        assert_eq!(dto["assigneeIds"].as_array().unwrap().len(), 2);
+        assert_eq!(dto["labels"][0]["id"], json!(label.id));
+        if n >= 3 {
+            assert_eq!(dto["blockedBy"][0]["id"], json!(ids[0]));
+            assert_eq!(dto["blockedBy"][1]["id"], json!(ids[1]));
+        }
+        expected.push(dto);
+        if matches!(n, 3 | 25 | 30) {
+            count.store(0, Ordering::Relaxed);
+            let rows = request(
+                &app.app,
+                "GET",
+                &format!("/api/v1/task/boards/{board}/tasks"),
+                Some(&token),
+                None,
+            )
+            .await
+            .expect(StatusCode::OK);
+            counts.push(count.load(Ordering::Relaxed));
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for dto in &expected {
+                assert_eq!(rows.iter().find(|row| row["id"] == dto["id"]), Some(dto));
+            }
+        }
+    }
+    assert_eq!(counts, [10, 10, 10]);
+    let totals = repo::spent_minutes_for_tasks(db, &ids).await.unwrap();
+    assert_eq!(totals.len(), 30);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(totals[id], i as i64 + 11);
+    }
+}

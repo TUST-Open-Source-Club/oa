@@ -134,10 +134,7 @@ pub async fn board_sync(
         None => state.now() - chrono::Duration::seconds(30),
     };
     let tasks = repo::list_tasks_updated_since(&state.db, board_id, since).await?;
-    let mut dtos = Vec::with_capacity(tasks.len());
-    for model in &tasks {
-        dtos.push(task_dto(&state, model).await?);
-    }
+    let dtos = task_queries::task_dtos(&state, &tasks).await?;
     Ok(Json(json!({
         "serverTime": state.now().to_rfc3339(),
         "tasks": dtos,

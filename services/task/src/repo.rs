@@ -1,9 +1,11 @@
 //! 数据访问层：只操作 task schema。
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use uuid::Uuid;
 
@@ -600,13 +602,35 @@ pub async fn list_task_assignees(
     db: &DatabaseConnection,
     task_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    use crate::entity::task_assignee;
+    Ok(assignees_for_tasks(db, &[task_id])
+        .await?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// 批量加载任务负责人。
+pub async fn assignees_for_tasks(
+    db: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<Uuid>>, AppError> {
+    let mut result = HashMap::new();
+    if ids.is_empty() {
+        return Ok(result);
+    }
     let rows = task_assignee::Entity::find()
-        .filter(task_assignee::Column::TaskId.eq(task_id))
+        .filter(task_assignee::Column::TaskId.is_in(ids.iter().copied()))
+        .order_by_asc(task_assignee::Column::AssignedAt)
+        .order_by_asc(task_assignee::Column::UserId)
         .all(db)
         .await
         .map_err(map_db_err)?;
-    Ok(rows.into_iter().map(|row| row.user_id).collect())
+    for row in rows {
+        result
+            .entry(row.task_id)
+            .or_insert_with(Vec::new)
+            .push(row.user_id);
+    }
+    Ok(result)
 }
 
 /// 更新任务状态（done 记录完成时间，active 清除）。
@@ -1275,26 +1299,45 @@ pub async fn delete_card_template(
         .map_err(map_db_err)
 }
 
-/// 卡片的前置任务。
-pub async fn list_blockers(
+/// 按阻塞任务创建时间依次分发给所有依赖它的任务。
+pub async fn blockers_for_tasks(
     db: &DatabaseConnection,
-    task_id: Uuid,
-) -> Result<Vec<task::Model>, AppError> {
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<task::Model>>, AppError> {
+    let mut result = HashMap::new();
+    if ids.is_empty() {
+        return Ok(result);
+    }
     let links = task_dependency::Entity::find()
-        .filter(task_dependency::Column::TaskId.eq(task_id))
+        .filter(task_dependency::Column::TaskId.is_in(ids.iter().copied()))
         .all(db)
         .await
         .map_err(map_db_err)?;
     if links.is_empty() {
-        return Ok(Vec::new());
+        return Ok(result);
     }
-    let ids: Vec<Uuid> = links.iter().map(|row| row.blocked_by_id).collect();
-    task::Entity::find()
-        .filter(task::Column::Id.is_in(ids))
+    let mut dependents = HashMap::new();
+    for link in links {
+        dependents
+            .entry(link.blocked_by_id)
+            .or_insert_with(Vec::new)
+            .push(link.task_id);
+    }
+    let blockers = task::Entity::find()
+        .filter(task::Column::Id.is_in(dependents.keys().copied()))
         .order_by_asc(task::Column::CreatedAt)
         .all(db)
         .await
-        .map_err(map_db_err)
+        .map_err(map_db_err)?;
+    for blocker in blockers {
+        for id in &dependents[&blocker.id] {
+            result
+                .entry(*id)
+                .or_insert_with(Vec::new)
+                .push(blocker.clone());
+        }
+    }
+    Ok(result)
 }
 
 /// 加依赖（幂等）。
@@ -1463,14 +1506,26 @@ pub async fn delete_time_entry(db: &DatabaseConnection, id: Uuid) -> Result<(), 
         .map_err(map_db_err)
 }
 
-/// 任务已登记工时合计（分钟）。
-pub async fn spent_minutes(db: &DatabaseConnection, task_id: Uuid) -> Result<i64, AppError> {
-    let rows = task_time_entry::Entity::find()
-        .filter(task_time_entry::Column::TaskId.eq(task_id))
+/// 在数据库内按任务汇总工时，无记录的任务不出现在结果中。
+pub async fn spent_minutes_for_tasks(
+    db: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, i64>, AppError> {
+    use task_time_entry::Column;
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let totals = task_time_entry::Entity::find()
+        .select_only()
+        .column(Column::TaskId)
+        .column_as(Column::Minutes.sum(), "minutes")
+        .filter(Column::TaskId.is_in(ids.iter().copied()))
+        .group_by(Column::TaskId)
+        .into_tuple::<(Uuid, i64)>()
         .all(db)
         .await
         .map_err(map_db_err)?;
-    Ok(rows.iter().map(|row| i64::from(row.minutes)).sum())
+    Ok(totals.into_iter().collect())
 }
 
 /// 看板燃尽：最近 `days` 天每日剩余预估分钟。
